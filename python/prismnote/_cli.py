@@ -214,32 +214,51 @@ def download_binary(version: str = __version__):
     sys.exit(1)
 
 
-def main():
-    """Main entry point."""
+def _requested_port(argv: list[str]) -> int:
+    """Port the server will use: --port/-p, else PRISMNOTE_PORT, else 8000.
+
+    The server binary validates its own arguments; this only decides which
+    URL to open in the browser, so anything unparseable falls back to 8000.
+    """
+    port = os.environ.get("PRISMNOTE_PORT") or "8000"
+    for i, arg in enumerate(argv):
+        if arg in ("--port", "-p") and i + 1 < len(argv):
+            port = argv[i + 1]
+        elif arg.startswith("--port="):
+            port = arg.split("=", 1)[1]
     try:
+        return int(port)
+    except ValueError:
+        return 8000
+
+
+def main():
+    """Main entry point. Arguments are forwarded to the server binary."""
+    try:
+        args = sys.argv[1:]
         binary_path = download_binary()
 
-        print("\n✨ Starting PrismNote...")
-        print("🌐 Opening http://localhost:8000 in your browser...\n")
+        if not any(a in ("-h", "--help", "-V", "--version") for a in args):
+            url = f"http://localhost:{_requested_port(args)}"
+            print("\n✨ Starting PrismNote...")
+            print(f"🌐 Opening {url} in your browser...\n")
+            # os.execv replaces this process and kills its threads, so open
+            # the browser from a detached helper process instead.
+            import subprocess
 
-        # Fork a process to open browser after server starts
-        import threading
-        import webbrowser
-
-        def open_browser_later():
-            import contextlib
-            import time
-
-            time.sleep(2)  # Wait for server to be ready
-            # Silent fail if browser can't open
-            with contextlib.suppress(Exception):
-                webbrowser.open("http://localhost:8000")
-
-        thread = threading.Thread(target=open_browser_later, daemon=True)
-        thread.start()
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import time, webbrowser; time.sleep(2); webbrowser.open(%r)" % url,
+                ],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
 
         # Exec the binary (this replaces the Python process)
-        os.execv(str(binary_path), [str(binary_path)])
+        os.execv(str(binary_path), [str(binary_path), *args])
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

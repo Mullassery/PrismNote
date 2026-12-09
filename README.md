@@ -78,6 +78,8 @@ Requirements: Rust (stable), Node 20.19+ (Vite 8), and Docker for sandboxed code
 ```bash
 pip install prismnote
 prismnote             # serves the app; printed URL, default http://localhost:8000
+prismnote --port 9000 # or PRISMNOTE_PORT=9000; always binds 127.0.0.1
+prismnote --version
 ```
 
 Create a notebook, add a SQL cell, and query, e.g., a local DuckDB file — or a Python cell and run it. Enable AI/config by copying [`.env.example`](.env.example) to `.env` (Google Sign-In and AI features are disabled until configured).

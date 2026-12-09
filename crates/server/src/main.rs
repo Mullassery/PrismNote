@@ -120,8 +120,86 @@ pub struct AppState {
     pub cloud_storage: tokio::sync::RwLock<cloud_storage::CloudStorageManager>,
 }
 
+const DEFAULT_PORT: u16 = 8000;
+
+const USAGE: &str = "\
+Usage: prismnote [--port <PORT>]
+
+Starts the PrismNote notebook server on http://127.0.0.1:<PORT>.
+
+Options:
+  -p, --port <PORT>  Port to listen on (default 8000; env PRISMNOTE_PORT)
+  -V, --version      Print the version and exit
+  -h, --help         Print this help and exit
+
+The server always binds to the loopback interface.";
+
+/// What the command line asks the binary to do.
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Serve { port: u16 },
+    PrintVersion,
+    PrintHelp,
+}
+
+fn parse_port(value: &str) -> Result<u16, String> {
+    match value.parse::<u16>() {
+        Ok(0) | Err(_) => Err(format!("invalid port '{value}': expected 1-65535")),
+        Ok(port) => Ok(port),
+    }
+}
+
+/// Parse CLI arguments (without the program name). An explicit `--port`
+/// overrides `PRISMNOTE_PORT`, which overrides the default.
+fn parse_cli<I: IntoIterator<Item = String>>(
+    args: I,
+    env_port: Option<&str>,
+) -> Result<CliAction, String> {
+    let mut port = match env_port {
+        Some(v) if !v.is_empty() => {
+            parse_port(v).map_err(|e| format!("PRISMNOTE_PORT: {e}"))?
+        }
+        _ => DEFAULT_PORT,
+    };
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-V" | "--version" => return Ok(CliAction::PrintVersion),
+            "-h" | "--help" => return Ok(CliAction::PrintHelp),
+            "-p" | "--port" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("{arg} requires a value"))?;
+                port = parse_port(&value)?;
+            }
+            other => match other.strip_prefix("--port=") {
+                Some(value) => port = parse_port(value)?,
+                None => return Err(format!("unrecognized argument '{other}'")),
+            },
+        }
+    }
+    Ok(CliAction::Serve { port })
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let env_port = std::env::var("PRISMNOTE_PORT").ok();
+    let port = match parse_cli(std::env::args().skip(1), env_port.as_deref()) {
+        Ok(CliAction::Serve { port }) => port,
+        Ok(CliAction::PrintVersion) => {
+            println!("prismnote {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Ok(CliAction::PrintHelp) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Err(message) => {
+            eprintln!("prismnote: {message}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+
     tracing_subscriber::fmt::init();
 
     // Fail fast if JWT_SECRET isn't configured, rather than starting a server
@@ -584,7 +662,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(middleware::origin_guard))
         .layer(TraceLayer::new_for_http());
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 8000));
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     tracing::info!("Server running on http://{}", addr);
     tracing::info!("Serving static files from ./frontend/dist");
 
@@ -592,4 +670,50 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(args: &[&str], env: Option<&str>) -> Result<CliAction, String> {
+        parse_cli(args.iter().map(|s| s.to_string()), env)
+    }
+
+    #[test]
+    fn defaults_to_port_8000() {
+        assert_eq!(parse(&[], None), Ok(CliAction::Serve { port: 8000 }));
+    }
+
+    #[test]
+    fn port_flag_forms() {
+        assert_eq!(parse(&["--port", "9001"], None), Ok(CliAction::Serve { port: 9001 }));
+        assert_eq!(parse(&["-p", "9002"], None), Ok(CliAction::Serve { port: 9002 }));
+        assert_eq!(parse(&["--port=9003"], None), Ok(CliAction::Serve { port: 9003 }));
+    }
+
+    #[test]
+    fn flag_overrides_env_and_env_overrides_default() {
+        assert_eq!(parse(&[], Some("7000")), Ok(CliAction::Serve { port: 7000 }));
+        assert_eq!(parse(&["--port", "7001"], Some("7000")), Ok(CliAction::Serve { port: 7001 }));
+        assert_eq!(parse(&[], Some("")), Ok(CliAction::Serve { port: 8000 }));
+    }
+
+    #[test]
+    fn version_and_help() {
+        assert_eq!(parse(&["--version"], None), Ok(CliAction::PrintVersion));
+        assert_eq!(parse(&["-V"], None), Ok(CliAction::PrintVersion));
+        assert_eq!(parse(&["--help"], None), Ok(CliAction::PrintHelp));
+        assert_eq!(parse(&["-h"], None), Ok(CliAction::PrintHelp));
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(parse(&["--port"], None).is_err());
+        assert!(parse(&["--port", "0"], None).is_err());
+        assert!(parse(&["--port", "70000"], None).is_err());
+        assert!(parse(&["--bind", "0.0.0.0"], None).is_err());
+        assert!(parse(&["notebook.ipynb"], None).is_err());
+        assert!(parse(&[], Some("abc")).is_err());
+    }
 }
