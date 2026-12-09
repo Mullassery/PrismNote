@@ -43,7 +43,7 @@ hmac.workspace = true
 sha2.workspace = true
 tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "chrono"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-rsa = "0.9"
+rsa = "0.10"
 pem = "3"
 # Real embedded DuckDB execution (bundled = compiles DuckDB from source, no
 # system library required). duckdb's C API is synchronous, so query calls
