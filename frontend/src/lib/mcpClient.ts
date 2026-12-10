@@ -352,7 +352,7 @@ class MCPClient {
       'Stdio transport is not yet implemented.\n' +
       'Please use HTTP transport instead (http://localhost:3001).\n' +
       'Full implementation planned for Phase 3 (estimated 2-4 weeks).\n' +
-      'Track progress: https://github.com/Mullassery/prismnote/issues/16'
+      'Track progress: https://github.com/Mullassery/PrismNote/issues/16'
     )
   }
 

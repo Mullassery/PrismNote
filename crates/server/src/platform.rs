@@ -154,7 +154,7 @@ impl Platform {
     pub fn download_url(&self, version: &str) -> String {
         let binary_name = self.binary_name();
         format!(
-            "https://github.com/Mullassery/prismnote/releases/download/v{}/{}",
+            "https://github.com/Mullassery/PrismNote/releases/download/v{}/{}",
             version, binary_name
         )
     }

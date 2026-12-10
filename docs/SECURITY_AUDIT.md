@@ -1,7 +1,7 @@
 # Security Vulnerability Audit - prismnote
 
 **Audit Date:** 2026-10-27
-**Repository:** /Users/georgimullassery/Desktop/Projects/prismnote
+**Repository:** https://github.com/Mullassery/PrismNote
 **Total Findings:** 31
 
 ## Summary

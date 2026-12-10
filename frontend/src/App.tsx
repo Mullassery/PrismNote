@@ -453,7 +453,7 @@ function App() {
                   <button onClick={() => { setOverlay('settings'); setRailMenu(null) }} className="w-full text-left px-3 py-1.5 rounded-md hover:bg-blue-600 hover:text-white">
                     Open Settings…
                   </button>
-                  <button onClick={() => { window.open('https://github.com/Mullassery/prismnote#readme', '_blank'); setRailMenu(null) }} className="w-full text-left px-3 py-1.5 rounded-md hover:bg-blue-600 hover:text-white">
+                  <button onClick={() => { window.open('https://github.com/Mullassery/PrismNote#readme', '_blank'); setRailMenu(null) }} className="w-full text-left px-3 py-1.5 rounded-md hover:bg-blue-600 hover:text-white">
                     Documentation
                   </button>
                 </>
@@ -579,7 +579,7 @@ function App() {
                     <div>
                       <p>✨ <span className="pn-text font-medium">No setup required.</span> Everything works locally.</p>
                     </div>
-                    <a href="https://github.com/Mullassery/prismnote" target="_blank" rel="noreferrer" className="text-blue-400 hover:text-blue-300 font-medium">
+                    <a href="https://github.com/Mullassery/PrismNote" target="_blank" rel="noreferrer" className="text-blue-400 hover:text-blue-300 font-medium">
                       GitHub →
                     </a>
                   </div>

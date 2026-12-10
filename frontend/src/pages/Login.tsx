@@ -342,7 +342,7 @@ export default function Login() {
             Your data stays on your machine. All computations run locally.
           </p>
           <p className="text-xs pn-faint mt-2">
-            <a href="https://github.com/Mullassery/prismnote" className="text-blue-400 hover:text-blue-300">
+            <a href="https://github.com/Mullassery/PrismNote" className="text-blue-400 hover:text-blue-300">
               Open Source on GitHub
             </a>
           </p>

@@ -496,9 +496,9 @@ IRkernel::installspec()
 - [Code Templates](./Code-Templates-Reference.md) - Template library
 
 ### Community
-- GitHub: github.com/Mullassery/prismnote
-- Issues: github.com/Mullassery/prismnote/issues
-- Discussions: github.com/Mullassery/prismnote/discussions
+- GitHub: github.com/Mullassery/PrismNote
+- Issues: github.com/Mullassery/PrismNote/issues
+- Discussions: github.com/Mullassery/PrismNote/discussions
 
 ### Learning
 - YouTube: [PrismNote Tutorials]
