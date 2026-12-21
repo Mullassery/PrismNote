@@ -2,9 +2,19 @@
 
 A fast, local-first, Jupyter-compatible data-science notebook with built-in AI.
 
-[![CI](../prismnote/actions/workflows/ci.yml/badge.svg)](../prismnote/actions/workflows/ci.yml)
-[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-[![prismnote on PyPI](https://img.shields.io/pypi/v/prismnote.svg?label=prismnote)](https://pypi.org/project/prismnote/)
+<!-- badges:start -->
+[![PyPI Version](https://img.shields.io/pypi/v/prismnote?logo=pypi&logoColor=white)](https://pypi.org/project/prismnote/)
+[![PyPI Downloads](https://img.shields.io/pypi/dm/prismnote?label=downloads%2Fmonth&logo=pypi&logoColor=white)](https://pypistats.org/packages/prismnote)
+[![Python Versions](https://img.shields.io/pypi/pyversions/prismnote?logo=python&logoColor=white)](https://pypi.org/project/prismnote/)
+[![License](https://img.shields.io/github/license/Mullassery/PrismNote)](https://github.com/Mullassery/PrismNote/blob/main/LICENSE)
+
+[![CI](https://github.com/Mullassery/PrismNote/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Mullassery/PrismNote/actions/workflows/ci.yml)
+
+[![GitHub Stars](https://img.shields.io/github/stars/Mullassery/PrismNote?style=social)](https://github.com/Mullassery/PrismNote/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/Mullassery/PrismNote?style=social)](https://github.com/Mullassery/PrismNote/forks)
+[![Last Commit](https://img.shields.io/github/last-commit/Mullassery/PrismNote)](https://github.com/Mullassery/PrismNote/commits/main)
+[![Open Issues](https://img.shields.io/github/issues/Mullassery/PrismNote)](https://github.com/Mullassery/PrismNote/issues)
+<!-- badges:end -->
 
 ## What it is
 
