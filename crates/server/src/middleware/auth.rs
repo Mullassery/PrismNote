@@ -105,7 +105,9 @@ where
     }
 }
 
-/// Role-based access control extractor (ensures user has specific role)
+/// Admin-only extractor: rejects (403) a signed-in user without the
+/// `Admin` role. It used to return `Ok` for everyone, so a handler that
+/// took it as a guard let any member through.
 pub struct RequireRole {
     pub user: CurrentUser,
     pub required_role: String,
@@ -116,24 +118,37 @@ impl<S> FromRequestParts<S> for RequireRole
 where
     S: Send + Sync,
 {
-    type Rejection = AuthError;
+    type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let user = CurrentUser::from_request_parts(parts, state).await?;
+        let user = CurrentUser::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
 
-        // Check if user has the required role
-        // For now, Admin role has all permissions
-        if user.roles.contains(&"Admin".to_string()) {
+        if user.roles.iter().any(|r| r == "Admin") {
             return Ok(RequireRole {
                 user,
                 required_role: "Admin".to_string(),
             });
         }
+        Err(RoleRejection.into_response())
+    }
+}
 
-        Ok(RequireRole {
-            user,
-            required_role: "Member".to_string(),
-        })
+/// Rejection for [`RequireRole`]: the user is signed in but not allowed.
+#[derive(Debug)]
+pub struct RoleRejection;
+
+impl IntoResponse for RoleRejection {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::FORBIDDEN,
+            Json(AuthError {
+                error: "forbidden".to_string(),
+                message: "this needs the Admin role".to_string(),
+            }),
+        )
+            .into_response()
     }
 }
 
@@ -147,6 +162,52 @@ mod tests {
     // (or against a poisoned lock from a `should_panic` test) when cargo
     // runs tests concurrently.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    // The env lock is held across the extractor's await on purpose: it keeps
+    // the other JWT_SECRET tests out while this one reads the secret.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn require_role_lets_only_admins_through() {
+        use crate::enterprise_auth::UserRole;
+        use axum::http::Request;
+
+        let token = {
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("JWT_SECRET", "test-secret-for-require-role");
+            let manager = EnterpriseAuthManager::new(get_jwt_secret());
+            move |roles: &[UserRole]| {
+                manager
+                    .generate_jwt("u1", "u1@example.com", roles)
+                    .unwrap()
+                    .access_token
+            }
+        };
+        let status = |bearer: Option<String>| async move {
+            let mut builder = Request::builder().uri("/");
+            if let Some(t) = bearer {
+                builder = builder.header("Authorization", format!("Bearer {t}"));
+            }
+            let (mut parts, _) = builder.body(()).unwrap().into_parts();
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("JWT_SECRET", "test-secret-for-require-role");
+            match RequireRole::from_request_parts(&mut parts, &()).await {
+                Ok(r) => {
+                    assert_eq!(r.required_role, "Admin");
+                    StatusCode::OK
+                }
+                Err(resp) => resp.status(),
+            }
+        };
+        assert_eq!(
+            status(Some(token(&[UserRole::Admin]))).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(Some(token(&[UserRole::Member]))).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(status(None).await, StatusCode::UNAUTHORIZED);
+    }
 
     #[test]
     fn test_jwt_secret_from_env() {
