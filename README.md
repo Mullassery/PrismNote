@@ -50,6 +50,23 @@ PrismNote is a data-science notebook served by a single executable: a Rust (Axum
 
 `v1.12.x` (PyPI). Active and CI-green for build/tests; the honest, current set of bugs and gaps is maintained in [docs/internal/ROADMAP_HONEST.md](docs/internal/ROADMAP_HONEST.md). Release history: [CHANGELOG.md](CHANGELOG.md) and GitHub Releases.
 
+## What is tested
+
+**Well**: automated tests run the real code, including failures, against the real database or service it needs. **Partly**: only some paths are tested, or a local stand-in replaces the outside service. **No**: no automated test runs it. Try anything not marked **Well** with your own setup before you rely on it.
+
+| Area | Tested | How | Not tested |
+|---|---|---|---|
+| Notebook kernel, files, permissions | **Well** | 180 Rust tests with a real Python kernel | No known gap |
+| SQLite and DuckDB cells | **Well** | Real databases | No known gap |
+| PostgreSQL cells | **Partly** | One round trip on a real server. The test passes without running when there is no server | Permissions, large results |
+| MySQL cells, Docker sandbox | **Partly** | The tests pass without running when there is no server or no Docker | They have not run in CI |
+| Web interface | **Partly** | 120 unit tests, and browser tests | Several people working at once |
+| Python helpers (`security`, `rate_limit`, `sql_validator`) | **Partly** | Unit tests | Not connected to the server. `security` and `middleware` need FastAPI, which `pip install prismnote` does not add |
+| Cloud warehouses, Kubernetes, storage | **No** | Only the shape of requests | Real accounts |
+| Extras `sql`, `postgres`, `duckdb`, `cloud`, `spark` | **No** | No test | They cannot be installed at the moment |
+
+Last checked: 2026-12-23.
+
 ## Semantic notebook diff/merge
 
 Reviewing `.ipynb` changes in Git is noisy because outputs and cell ids change.
