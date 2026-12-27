@@ -25,7 +25,8 @@ pub struct ColumnLineage {
     pub upstream: Vec<ColumnRef>,   // columns this depends on
     pub downstream: Vec<ColumnRef>, // columns that depend on this
     pub operations: Vec<String>,    // transformations applied
-    pub data_quality_score: f64,
+    /// `None` until lineage is connected to real quality checks.
+    pub data_quality_score: Option<f64>,
 }
 
 pub struct LineageGraph {
@@ -79,7 +80,7 @@ impl LineageGraph {
             upstream: upstream.into_iter().collect(),
             downstream: downstream.into_iter().collect(),
             operations,
-            data_quality_score: 0.95, // TODO: calculate from quality checks
+            data_quality_score: None,
         }
     }
 

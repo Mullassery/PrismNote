@@ -5908,6 +5908,15 @@ pub async fn delete_saved_query(
 // Data Preview & Profiling — v1.2.1
 // ════════════════════════════════════════════════════════════════════════════
 
+/// Body for endpoints that are routed but have no real data source behind them.
+/// They answer 501 so a client can never mistake a template for a measurement.
+fn not_implemented(feature: &str) -> serde_json::Value {
+    json!({
+        "error": "not_implemented",
+        "message": format!("{feature} is not implemented: nothing was measured"),
+    })
+}
+
 #[derive(Deserialize)]
 pub struct DataPreviewRequest {
     pub data_source: String, // table name, file path, query
@@ -5916,80 +5925,27 @@ pub struct DataPreviewRequest {
 
 /// Get enhanced data preview with statistics
 pub async fn get_data_preview_with_stats(
-    user: CurrentUser,
-    State(state): State<Arc<AppState>>,
+    _user: CurrentUser,
     Json(req): Json<DataPreviewRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    tracing::info!(
-        "User {} requested data preview for: {}",
-        user.user_id,
-        req.data_source
-    );
-
-    // For now, return a template showing what enhanced preview would include
-    // In production, this would query the actual data and compute statistics
-    Ok(Json(json!({
-        "data_source": req.data_source,
-        "statistics": {
-            "total_rows": 0,
-            "total_columns": 0,
-            "memory_mb": 0.0,
-        },
-        "columns": [],
-        "preview": {
-            "head": [],
-            "tail": [],
-        },
-        "quality_metrics": {
-            "null_percent": 0.0,
-            "duplicate_rows": 0,
-            "data_quality_score": 100,
-        },
-        "message": "Data preview endpoint ready for integration with DuckDB/data sources"
-    })))
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut body = not_implemented("data preview statistics");
+    body["data_source"] = json!(req.data_source);
+    body["limit"] = json!(req.limit);
+    (StatusCode::NOT_IMPLEMENTED, Json(body))
 }
 
 /// Get column statistics for data profiling
 pub async fn get_column_statistics(
     _user: CurrentUser,
     Query(params): Query<std::collections::HashMap<String, String>>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
     let column_name = params.get("column").ok_or((
         StatusCode::BAD_REQUEST,
         "Column parameter required".to_string(),
     ))?;
-
-    // Template response showing what column stats would include
-    Ok(Json(json!({
-        "column": column_name,
-        "statistics": {
-            "data_type": "unknown",
-            "null_count": 0,
-            "null_percent": 0.0,
-            "unique_count": 0,
-            "unique_percent": 0.0,
-            "numeric": {
-                "min": null,
-                "max": null,
-                "mean": null,
-                "median": null,
-                "std_dev": null,
-                "p25": null,
-                "p75": null,
-                "p95": null,
-            },
-            "string": {
-                "min_length": null,
-                "max_length": null,
-                "avg_length": null,
-                "top_values": [],
-            }
-        },
-        "distribution": {
-            "histogram": [],
-            "value_counts": [],
-        }
-    })))
+    let mut body = not_implemented("column statistics");
+    body["column"] = json!(column_name);
+    Ok((StatusCode::NOT_IMPLEMENTED, Json(body)))
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -6333,7 +6289,7 @@ pub async fn create_quality_assertion(
             "name": assertion.name,
             "severity": assertion.severity,
             "created_at": assertion.created_at,
-            "message": "Quality assertion created"
+            "message": "Quality assertion validated but not stored or run"
         })),
     )
 }
@@ -6341,52 +6297,17 @@ pub async fn create_quality_assertion(
 pub async fn get_quality_score(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let table_id = params.get("table_id").map(|s| s.as_str()).unwrap_or("");
-
-    // TODO: Fetch actual quality assertions and run them
-    (
-        StatusCode::OK,
-        Json(json!({
-            "table_id": table_id,
-            "overall_quality_score": 87.5,
-            "passed_assertions": 7,
-            "failed_assertions": 1,
-            "warning_assertions": 0,
-            "recommendations": vec![
-                "Fix NULL values in email_address column",
-                "Add uniqueness check on user_id"
-            ]
-        })),
-    )
+    let mut body = not_implemented("quality scores");
+    body["table_id"] = json!(params.get("table_id"));
+    (StatusCode::NOT_IMPLEMENTED, Json(body))
 }
 
 pub async fn run_quality_checks(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let table_id = params.get("table_id").map(|s| s.as_str()).unwrap_or("");
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "table_id": table_id,
-            "checks_run": 8,
-            "passed": 7,
-            "failed": 1,
-            "duration_ms": 234,
-            "results": [
-                {
-                    "check": "NOT NULL: email_address",
-                    "status": "passed",
-                    "rows_affected": 0
-                },
-                {
-                    "check": "UNIQUE: user_id",
-                    "status": "failed",
-                    "rows_affected": 3
-                }
-            ]
-        })),
-    )
+    let mut body = not_implemented("running quality checks");
+    body["table_id"] = json!(params.get("table_id"));
+    (StatusCode::NOT_IMPLEMENTED, Json(body))
 }
 
 // ────────────────────────────────────────────────────────────────────────────

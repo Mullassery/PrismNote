@@ -13,6 +13,10 @@ accuracy in this pass).
 
 ## [Unreleased]
 
+### Fixed
+- The quality-score, quality-check, data-preview and column-statistics endpoints returned
+  invented numbers. They now answer 501, and lineage reports no quality score.
+
 ## [1.12.8] - 2026-12-27
 
 ### Fixed
