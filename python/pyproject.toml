@@ -25,6 +25,11 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Mullassery/PrismNote"
+Repository = "https://github.com/Mullassery/PrismNote"
+Issues = "https://github.com/Mullassery/PrismNote/issues"
+
 [project.scripts]
 prismnote = "prismnote._cli:main"
 

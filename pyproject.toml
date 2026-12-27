@@ -122,7 +122,6 @@ Documentation = "https://github.com/Mullassery/PrismNote#readme"
 "Bug Tracker" = "https://github.com/Mullassery/PrismNote/issues"
 Changelog = "https://github.com/Mullassery/PrismNote/releases"
 "Source Code" = "https://github.com/Mullassery/PrismNote/tree/main"
-Discussions = "https://github.com/Mullassery/PrismNote/discussions"
 
 [project.scripts]
 prismnote = "prismnote._cli:main"

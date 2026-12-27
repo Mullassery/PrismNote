@@ -1,5 +1,11 @@
 {
   "name": "frontend",
+  "author": "Georgi Mammen Mullassery <mullassery@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Mullassery/PrismNote.git",
+    "directory": "frontend"
+  },
   "private": true,
   "version": "1.12.0",
   "type": "module",
