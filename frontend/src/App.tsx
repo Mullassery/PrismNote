@@ -377,15 +377,15 @@ function App() {
                 ))
               : (
                 <>
-                  {auth.user && (
+                  {auth.user && !auth.user.local && (
                     <>
                       <div className="px-3 py-2 flex items-center gap-2 border-b pn-bd">
                         <div className="w-8 h-8 rounded-full prism-bg flex items-center justify-center text-white text-sm font-semibold">
-                          {auth.user.display_name.charAt(0).toUpperCase()}
+                          {auth.user.email.charAt(0).toUpperCase()}
                         </div>
                         <div className="leading-tight">
-                          <div className="pn-text text-[13px] font-medium">{auth.user.display_name}</div>
-                          <div className="pn-faint text-[11px]">{auth.user.email}</div>
+                          <div className="pn-text text-[13px] font-medium">{auth.user.email}</div>
+                          <div className="pn-faint text-[11px]">{auth.user.roles.join(', ')}</div>
                         </div>
                       </div>
                       <div className="px-3 py-1">
