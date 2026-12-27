@@ -88,7 +88,7 @@ pip install prismnote
 prismnote
 ```
 
-On first run, the thin Python launcher (`python/prismnote/_cli.py`) downloads the matching prebuilt server binary from [GitHub Releases](../PrismNote/releases) and execs it. Releases up to 1.12.7 do not include the binaries the launcher needs. From the next release on, [`release.yml`](.github/workflows/release.yml) builds them for macOS (Apple Silicon and Intel), Linux (x86_64 and ARM64) and Windows (x86_64). Until then, and on other platforms, build from source:
+On first run, the thin Python launcher (`python/prismnote/_cli.py`) downloads the matching prebuilt server binary from [GitHub Releases](../PrismNote/releases) and execs it. Version 1.12.8 is the first with binaries for every supported platform, built by [`release.yml`](.github/workflows/release.yml): macOS (Apple Silicon and Intel), Linux (x86_64 and ARM64) and Windows (x86_64). Versions 1.12.1 to 1.12.7 cannot start, so upgrade. On other platforms, build from source:
 
 ```bash
 git clone ../PrismNote
@@ -130,7 +130,6 @@ Create a notebook, add a SQL cell, and query, e.g., a local DuckDB file — or a
 ## Known issues and deferred work
 
 **Blocked / failed:**
-- Publish a release with binaries: push a `v*` tag, wait for `release.yml`, then upload to PyPI.
 - Idle kernel eviction.
 
 **Rejected / deferred:**

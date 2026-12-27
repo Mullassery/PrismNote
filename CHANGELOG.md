@@ -13,6 +13,8 @@ accuracy in this pass).
 
 ## [Unreleased]
 
+## [1.12.8] - 2026-12-27
+
 ### Fixed
 - **Installing from PyPI.** The launcher asked for release 1.12.4 whatever its
   own version was. It now asks for its own version, keeps one download per
