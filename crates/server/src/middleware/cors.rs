@@ -87,13 +87,12 @@ pub async fn origin_guard(req: Request<Body>, next: Next) -> Response {
         method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
-    if state_changing {
-        if let Some(origin) = req
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|h| h.to_str().ok())
-        {
-            if !origin_is_local(origin) {
+    // CORS does not apply to WebSockets: without this, any website could open
+    // one and read cell output as it is printed.
+    let websocket = req.headers().contains_key(header::UPGRADE);
+    if state_changing || websocket {
+        if let Some(origin) = req.headers().get(header::ORIGIN) {
+            if !origin.to_str().is_ok_and(origin_is_local) {
                 return (
                     StatusCode::FORBIDDEN,
                     "Cross-origin request blocked",

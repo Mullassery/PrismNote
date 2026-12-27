@@ -1,3 +1,4 @@
+mod accounts;
 mod ai;
 mod ai_training;
 mod airflow_integration;
@@ -283,6 +284,8 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    let auth = axum::middleware::from_fn_with_state(state.clone(), middleware::auth::authenticate);
+
     let api_routes = Router::new()
         .route(
             "/notebooks",
@@ -538,28 +541,17 @@ async fn main() -> anyhow::Result<()> {
         // Global search (v0.3)
         .route("/search", post(api::search_notebooks))
         // Authentication endpoints (v1.2.0)
-        .route("/auth/register", post(api::auth_register))
-        .route("/auth/login", post(api::auth_login))
-        .route("/auth/google", post(api::auth_google))
-        .route("/auth/csrf", get(api::get_csrf_token))
-        // Protected endpoints (require JWT)
-        .route("/auth/me", get(api::get_me))
-        .route("/auth/logout", post(api::logout))
-        .route("/auth/sessions", get(api::list_sessions))
+        .route("/auth/status", get(accounts::status))
+        .route("/auth/register", post(accounts::register))
+        .route("/auth/login", post(accounts::login))
+        .route("/auth/google", post(accounts::google))
+        .route("/auth/refresh", post(accounts::refresh))
+        .route("/auth/me", get(accounts::me))
+        .route("/auth/logout", post(accounts::logout))
+        .route("/auth/sessions", get(accounts::list_sessions))
         .route(
             "/auth/sessions/:session_id",
-            delete(api::revoke_session_endpoint),
-        )
-        // Ownership-protected notebook endpoints
-        .route(
-            "/notebooks/secure/:id",
-            get(api::get_notebook_secure)
-                .put(api::update_notebook_secure)
-                .delete(api::delete_notebook_secure),
-        )
-        .route(
-            "/notebooks/secure/:id/execute",
-            post(api::execute_cell_secure),
+            delete(accounts::revoke_session),
         )
         .route("/notebooks/accessible", get(api::list_accessible_notebooks))
         .route("/notebooks/:id/share", post(api::share_notebook))
@@ -650,10 +642,12 @@ async fn main() -> anyhow::Result<()> {
                 axum::Json(serde_json::json!({ "error": "no such API endpoint" })),
             )
         })
+        .layer(auth.clone())
         .with_state(state.clone());
 
     let ws_routes = Router::new()
         .route("/notebook/:id", axum::routing::get(ws::notebook_ws))
+        .layer(auth)
         .with_state(state);
 
     let app = Router::new()

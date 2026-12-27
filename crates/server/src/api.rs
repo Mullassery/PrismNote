@@ -38,15 +38,41 @@ fn write_notebook(path: &std::path::Path, notebook: &Notebook) -> std::io::Resul
     )
 }
 
-pub async fn list_notebooks(State(state): State<Arc<AppState>>) -> Json<NotebookList> {
-    let notebooks = crate::files::list_notebooks(&state.notebooks_dir)
+pub fn notebook_exists(state: &AppState, id: &str) -> bool {
+    notebook_file(state, id).is_file()
+}
+
+/// The notebooks `user` can open: for an administrator, all of them.
+async fn visible_notebooks(state: &AppState, user: &CurrentUser) -> Vec<Notebook> {
+    let all = crate::files::list_notebooks(&state.notebooks_dir)
         .into_iter()
-        .map(|(_, notebook)| notebook)
-        .collect();
+        .map(|(_, notebook)| notebook);
+    if user.is_admin() {
+        return all.collect();
+    }
+    let allowed: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT notebook_id FROM notebooks WHERE owner_id = ?1
+         UNION SELECT notebook_id FROM notebook_access WHERE user_id = ?1",
+    )
+    .bind(&user.user_id)
+    .fetch_all(&state.db_pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+    all.filter(|n| allowed.contains(&n.id)).collect()
+}
+
+pub async fn list_notebooks(
+    user: CurrentUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<NotebookList> {
+    let notebooks = visible_notebooks(&state, &user).await;
     Json(NotebookList { notebooks })
 }
 
 pub async fn create_notebook(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateNotebookRequest>,
 ) -> Result<(StatusCode, Json<Notebook>), (StatusCode, Json<serde_json::Value>)> {
@@ -63,6 +89,7 @@ pub async fn create_notebook(
     };
 
     write_notebook(&notebook_file(&state, &id), &notebook).map_err(save_failed)?;
+    let _ = check_notebook_owner(&state.db_pool, &user.user_id, &id).await; // records the owner
     Ok((StatusCode::CREATED, Json(notebook)))
 }
 
@@ -92,7 +119,14 @@ pub async fn delete_notebook(
     Path(id): Path<String>,
 ) -> StatusCode {
     match std::fs::remove_file(notebook_file(&state, &id)) {
-        Ok(_) => StatusCode::NO_CONTENT,
+        Ok(_) => {
+            // Its shares and history go with it.
+            let _ = sqlx::query("DELETE FROM notebooks WHERE notebook_id = ?")
+                .bind(&id)
+                .execute(&state.db_pool)
+                .await;
+            StatusCode::NO_CONTENT
+        }
         Err(_) => StatusCode::NOT_FOUND,
     }
 }
@@ -401,10 +435,12 @@ pub async fn execute_cell(
     // Live output goes to WebSocket clients tagged with this cell's id. It is
     // extra: the response below has everything.
     let (stream, mut chunks) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let (live, cell_id) = (state.stream_tx.clone(), req.cell_id.clone());
+    let (live, cell_id, notebook) = (state.stream_tx.clone(), req.cell_id.clone(), id.clone());
     tokio::spawn(async move {
         while let Some(chunk) = chunks.recv().await {
-            let _ = live.send(json!({ "cell_id": cell_id, "text": chunk }).to_string());
+            let _ = live.send(
+                json!({ "notebook_id": notebook, "cell_id": cell_id, "text": chunk }).to_string(),
+            );
         }
     });
 
@@ -445,23 +481,15 @@ pub struct TerminalRequest {
 /// Run a shell command and return combined stdout+stderr. Local dev tool — runs
 /// in the server process's working directory (or `cwd` if provided).
 pub async fn terminal_exec(
-    crate::middleware::auth::CurrentUser { user_id, roles, .. }: crate::middleware::auth::CurrentUser,
+    user: crate::middleware::auth::CurrentUser,
     Json(req): Json<TerminalRequest>,
 ) -> Json<serde_json::Value> {
-    // Restrict terminal exec to authenticated admin users only to prevent
-    // arbitrary command execution by unauthenticated/unauthorized callers.
-    let is_admin = roles.iter().any(|r| r == "Admin" || r == "admin");
-    if !is_admin {
+    if !user.is_admin() {
         return Json(serde_json::json!({
-            "output": "prismnote: permission denied (admin required)",
+            "output": "prismnote: permission denied (administrator required)",
             "exit_code": 126
         }));
     }
-
-    // Avoid invoking a shell with arbitrary user strings where possible.
-    // For safety, we still support shell mode but the endpoint is now
-    // authenticated and admin-gated. Additional validation could be added,
-    // but the critical fix is to require authentication and authorization.
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(&req.command);
     if let Some(dir) = req.cwd.as_ref() {
@@ -2206,10 +2234,12 @@ fn write_private(path: &std::path::Path, content: &str) {
 fn without_password(mut conn: crate::db::DatabaseConnection) -> crate::db::DatabaseConnection {
     conn.password = None;
     // A connection URL can hold one too: scheme://user:password@host
-    conn.url = conn.url.map(|url| match (url.split_once("://"), url.rfind('@')) {
-        (Some((scheme, _)), Some(at)) => format!("{scheme}://{}", &url[at + 1..]),
-        _ => url,
-    });
+    conn.url = conn
+        .url
+        .map(|url| match (url.split_once("://"), url.rfind('@')) {
+            (Some((scheme, _)), Some(at)) => format!("{scheme}://{}", &url[at + 1..]),
+            _ => url,
+        });
     conn
 }
 
@@ -2908,9 +2938,8 @@ pub async fn estimate_cloud_query_cost(
 
 /// Jobs and endpoints started since the server did.
 fn training() -> &'static tokio::sync::Mutex<crate::ai_training::AITrainingManager> {
-    static MANAGER: std::sync::OnceLock<
-        tokio::sync::Mutex<crate::ai_training::AITrainingManager>,
-    > = std::sync::OnceLock::new();
+    static MANAGER: std::sync::OnceLock<tokio::sync::Mutex<crate::ai_training::AITrainingManager>> =
+        std::sync::OnceLock::new();
     MANAGER.get_or_init(|| {
         let key = std::env::var("RUNPOD_API_KEY").ok();
         tokio::sync::Mutex::new(crate::ai_training::AITrainingManager::new(key))
@@ -4538,567 +4567,11 @@ pub async fn search_notebooks(
 // Authentication Endpoints (v1.2.0)
 // ════════════════════════════════════════════════════════════════════════════
 
-use crate::enterprise_auth::{EnterpriseAuthManager, UserRole};
-use std::collections::HashMap;
-
-#[derive(Deserialize)]
-pub struct RegisterRequest {
-    pub email: String,
-    pub password: String,
-    pub display_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct LoginRequest {
-    pub email: String,
-    pub password: String,
-}
-
-#[derive(Serialize)]
-pub struct AuthResponse {
-    pub access_token: String,
-    pub refresh_token: Option<String>,
-    pub token_type: String,
-    pub expires_in: u32,
-    pub user: UserResponse,
-}
-
-#[derive(Serialize)]
-pub struct UserResponse {
-    pub user_id: String,
-    pub email: String,
-    pub display_name: String,
-    pub roles: Vec<String>,
-}
-
-#[derive(Clone)]
-pub struct User {
-    pub user_id: String,
-    pub email: String,
-    pub password_hash: String,
-    pub display_name: String,
-    pub created_at: String,
-}
-
-pub async fn auth_register(
-    Json(req): Json<RegisterRequest>,
-) -> Result<Json<AuthResponse>, (StatusCode, String)> {
-    // Validate email format
-    if !req.email.contains('@') {
-        return Err((StatusCode::BAD_REQUEST, "Invalid email format".to_string()));
-    }
-
-    // Validate password length (minimum 12 characters)
-    if req.password.len() < 12 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Password must be at least 12 characters".to_string(),
-        ));
-    }
-
-    // Hash password with bcrypt
-    let password_hash = bcrypt::hash(&req.password, 12)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Create user
-    let user_id = format!("user-{}", Uuid::new_v4());
-    let display_name = req
-        .display_name
-        .unwrap_or_else(|| req.email.split('@').next().unwrap_or("User").to_string());
-
-    // Generate JWT using the configured JWT_SECRET (fails fast if unset — see
-    // crate::middleware::auth::get_jwt_secret)
-    let auth_manager = EnterpriseAuthManager::new(crate::middleware::auth::get_jwt_secret());
-    let jwt_token = auth_manager
-        .generate_jwt(&user_id, &req.email, &[UserRole::Member])
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    Ok(Json(AuthResponse {
-        access_token: jwt_token.access_token,
-        refresh_token: jwt_token.refresh_token,
-        token_type: jwt_token.token_type,
-        expires_in: jwt_token.expires_in,
-        user: UserResponse {
-            user_id,
-            email: req.email,
-            display_name,
-            roles: vec!["Member".to_string()],
-        },
-    }))
-}
-
-pub async fn auth_login(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<LoginRequest>,
-) -> Result<Json<AuthResponse>, (StatusCode, String)> {
-    // For now, just validate that we have email and password
-    if !req.email.contains('@') {
-        let event = crate::audit::AuditEvent::new(
-            "unknown".to_string(),
-            crate::audit::ACTION_FAILED_LOGIN.to_string(),
-        )
-        .with_error("Invalid email format");
-        let _ = crate::audit::log_event(&state.db_pool, event).await;
-        return Err((StatusCode::BAD_REQUEST, "Invalid email format".to_string()));
-    }
-
-    if req.password.len() < 8 {
-        let event = crate::audit::AuditEvent::new(
-            req.email.clone(),
-            crate::audit::ACTION_FAILED_LOGIN.to_string(),
-        )
-        .with_error("Invalid credentials");
-        let _ = crate::audit::log_event(&state.db_pool, event).await;
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "Invalid email or password".to_string(),
-        ));
-    }
-
-    // Generate JWT for now (will be tied to user database later)
-    let user_id = format!("user-{}", Uuid::new_v4());
-    let auth_manager = EnterpriseAuthManager::new(crate::middleware::auth::get_jwt_secret());
-    let jwt_token = auth_manager
-        .generate_jwt(&user_id, &req.email, &[UserRole::Member])
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Log successful login
-    let event =
-        crate::audit::AuditEvent::new(user_id.clone(), crate::audit::ACTION_LOGIN.to_string())
-            .with_details(json!({ "email": req.email }));
-    let _ = crate::audit::log_event(&state.db_pool, event).await;
-
-    Ok(Json(AuthResponse {
-        access_token: jwt_token.access_token,
-        refresh_token: jwt_token.refresh_token,
-        token_type: jwt_token.token_type,
-        expires_in: jwt_token.expires_in,
-        user: UserResponse {
-            user_id,
-            email: req.email.clone(),
-            display_name: req.email.split('@').next().unwrap_or("User").to_string(),
-            roles: vec!["Member".to_string()],
-        },
-    }))
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// Google OAuth (v1.3.0)
-// ════════════════════════════════════════════════════════════════════════════
-
-#[derive(Deserialize)]
-pub struct GoogleOAuthRequest {
-    pub credential: String,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct GoogleTokenPayload {
-    pub iss: String,
-    pub azp: Option<String>,
-    pub aud: String,
-    pub sub: String,
-    pub email: String,
-    pub email_verified: bool,
-    pub at_hash: Option<String>,
-    pub iat: i64,
-    pub exp: i64,
-    pub name: Option<String>,
-    pub picture: Option<String>,
-    pub given_name: Option<String>,
-    pub family_name: Option<String>,
-}
-
-pub async fn auth_google(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<GoogleOAuthRequest>,
-) -> Result<Json<AuthResponse>, (StatusCode, String)> {
-    // Decode and verify Google JWT token (ID token)
-    // For production, use Google's official verification: https://github.com/googleapis/google-api-rust-client
-    // For now, we'll do basic validation
-
-    use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
-
-    // Get Google's public keys
-    let client = reqwest::Client::new();
-    let jwks_uri = "https://www.googleapis.com/oauth2/v3/certs";
-
-    let resp = client
-        .get(jwks_uri)
-        .send()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let jwks: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Decode the JWT header to get the key ID
-    let header = jsonwebtoken::decode_header(&req.credential)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid token format".to_string()))?;
-
-    let kid = header.kid.ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            "Missing key ID in token".to_string(),
-        )
-    })?;
-
-    // Find the matching public key
-    let keys = jwks.get("keys").and_then(|k| k.as_array()).ok_or_else(|| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Invalid JWKS response".to_string(),
-        )
-    })?;
-
-    let key_data = keys
-        .iter()
-        .find(|k| k.get("kid").and_then(|v| v.as_str()) == Some(&kid))
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Key not found".to_string()))?;
-
-    // Build PEM key from JWK
-    let n = key_data
-        .get("n")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid key format".to_string()))?;
-    let e = key_data
-        .get("e")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid key format".to_string()))?;
-
-    // Create RSA key from n and e
-    let key_str = format!(
-        "-----BEGIN RSA PUBLIC KEY-----\n{}\n{}-----END RSA PUBLIC KEY-----",
-        n, e
-    );
-    let decoding_key = DecodingKey::from_rsa_components(n, e)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid RSA key".to_string()))?;
-
-    // Verify and decode the token
-    let token_data = decode::<GoogleTokenPayload>(
-        &req.credential,
-        &decoding_key,
-        &Validation::new(Algorithm::RS256),
-    )
-    .map_err(|e| {
-        tracing::error!("Token verification failed: {}", e);
-        (StatusCode::UNAUTHORIZED, "Invalid token".to_string())
-    })?;
-
-    let payload = token_data.claims;
-
-    // Verify email is verified
-    if !payload.email_verified {
-        return Err((StatusCode::UNAUTHORIZED, "Email not verified".to_string()));
-    }
-
-    // Create or get user
-    let user_id = format!("google-{}", payload.sub);
-    let display_name = payload
-        .name
-        .clone()
-        .or(payload.given_name.clone())
-        .unwrap_or_else(|| {
-            payload
-                .email
-                .split('@')
-                .next()
-                .unwrap_or("User")
-                .to_string()
-        });
-
-    // Generate JWT
-    let auth_manager = EnterpriseAuthManager::new(crate::middleware::auth::get_jwt_secret());
-    let jwt_token = auth_manager
-        .generate_jwt(&user_id, &payload.email, &[UserRole::Member])
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Log successful login
-    let event =
-        crate::audit::AuditEvent::new(user_id.clone(), crate::audit::ACTION_LOGIN.to_string())
-            .with_details(json!({ "email": &payload.email, "provider": "google" }));
-    let _ = crate::audit::log_event(&state.db_pool, event).await;
-
-    Ok(Json(AuthResponse {
-        access_token: jwt_token.access_token,
-        refresh_token: jwt_token.refresh_token,
-        token_type: jwt_token.token_type,
-        expires_in: jwt_token.expires_in,
-        user: UserResponse {
-            user_id,
-            email: payload.email,
-            display_name,
-            roles: vec!["Member".to_string()],
-        },
-    }))
-}
-
-#[derive(Serialize)]
-pub struct CsrfTokenResponse {
-    pub token: String,
-    pub expires_in: u32,
-}
-
-pub async fn get_csrf_token() -> Json<CsrfTokenResponse> {
-    Json(CsrfTokenResponse {
-        token: format!("csrf-{}", Uuid::new_v4()),
-        expires_in: 3600,
-    })
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// Authenticated Endpoint Examples (v1.2.0)
-// ════════════════════════════════════════════════════════════════════════════
-
-use crate::middleware::{
-    check_notebook_owner, check_notebook_permission, CurrentUser, NotebookPermission,
-};
-
-#[derive(Serialize)]
-pub struct AuthenticatedResponse {
-    pub message: String,
-    pub user_id: String,
-    pub email: String,
-    pub roles: Vec<String>,
-}
-
-/// Example: Get current user info (requires authentication)
-pub async fn get_me(user: CurrentUser) -> Json<AuthenticatedResponse> {
-    Json(AuthenticatedResponse {
-        message: "Successfully authenticated".to_string(),
-        user_id: user.user_id,
-        email: user.email,
-        roles: user.roles,
-    })
-}
-
-/// Example: List notebooks with authentication
-pub async fn list_notebooks_authenticated(
-    user: CurrentUser,
-    State(state): State<Arc<AppState>>,
-) -> Json<AuthenticatedResponse> {
-    // Future: Filter notebooks by user's access permissions
-    tracing::info!("User {} listed notebooks", user.user_id);
-
-    Json(AuthenticatedResponse {
-        message: format!("Notebooks listed for {}", user.email),
-        user_id: user.user_id,
-        email: user.email,
-        roles: user.roles,
-    })
-}
-
-#[derive(Deserialize)]
-pub struct LogoutRequest {
-    pub session_id: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct LogoutResponse {
-    pub message: String,
-    pub user_id: String,
-}
-
-/// Example: Logout endpoint (requires authentication)
-pub async fn logout(
-    user: CurrentUser,
-    State(state): State<Arc<AppState>>,
-    Json(_req): Json<LogoutRequest>,
-) -> (StatusCode, Json<LogoutResponse>) {
-    let user_id = user.user_id.clone();
-
-    // Log logout event
-    let event =
-        crate::audit::AuditEvent::new(user_id.clone(), crate::audit::ACTION_LOGOUT.to_string());
-    let _ = crate::audit::log_event(&state.db_pool, event).await;
-
-    tracing::info!("User {} logged out", user_id);
-
-    (
-        StatusCode::OK,
-        Json(LogoutResponse {
-            message: "Successfully logged out".to_string(),
-            user_id,
-        }),
-    )
-}
-
-#[derive(Serialize)]
-pub struct SessionInfo {
-    pub session_id: String,
-    pub user_id: String,
-    pub created_at: String,
-    pub expires_at: String,
-    pub ip_address: Option<String>,
-    pub user_agent: Option<String>,
-}
-
-/// List user's active sessions
-pub async fn list_sessions(user: CurrentUser) -> (StatusCode, Json<Vec<SessionInfo>>) {
-    // Future: Query sessions from database
-    // For now, return a mock response showing current session
-    let session = SessionInfo {
-        session_id: format!("sess-{}", Uuid::new_v4()),
-        user_id: user.user_id,
-        created_at: chrono::Local::now().to_rfc3339(),
-        expires_at: (chrono::Local::now() + chrono::Duration::hours(8)).to_rfc3339(),
-        ip_address: None,
-        user_agent: None,
-    };
-
-    (StatusCode::OK, Json(vec![session]))
-}
-
-/// Revoke a specific session
-pub async fn revoke_session_endpoint(
-    user: CurrentUser,
-    Path(session_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    // Future: Revoke session from database
-    tracing::info!("User {} revoked session {}", user.user_id, session_id);
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "message": "Session revoked",
-            "session_id": session_id,
-        })),
-    )
-}
+use crate::middleware::{check_notebook_owner, CurrentUser};
 
 // ════════════════════════════════════════════════════════════════════════════
 // Ownership-Protected Notebook Endpoints (Phase 3.2)
 // ════════════════════════════════════════════════════════════════════════════
-
-/// Get a notebook (requires read permission)
-pub async fn get_notebook_secure(
-    user: CurrentUser,
-    Path(id): Path<String>,
-    State(state): State<Arc<AppState>>,
-) -> Result<(StatusCode, Json<Option<Notebook>>), (StatusCode, String)> {
-    // Check permission
-    match check_notebook_permission(&state.db_pool, &user.user_id, &id).await {
-        Ok(perm) if perm.can_read() => {
-            tracing::info!("User {} reading notebook {}", user.user_id, id);
-
-            // Fetch notebook (same logic as before)
-            let path = notebook_file(&state, &id);
-            match std::fs::read_to_string(&path) {
-                Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
-                    Ok(ipynb) => match crate::files::from_ipynb(ipynb, &id) {
-                        Ok(nb) => Ok((StatusCode::OK, Json(Some(nb)))),
-                        Err(_) => Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(None))),
-                    },
-                    Err(_) => Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(None))),
-                },
-                Err(_) => Ok((StatusCode::NOT_FOUND, Json(None))),
-            }
-        }
-        _ => {
-            tracing::warn!("User {} denied access to notebook {}", user.user_id, id);
-            Err((StatusCode::FORBIDDEN, "Access denied".to_string()))
-        }
-    }
-}
-
-/// Update a notebook (requires write permission)
-pub async fn update_notebook_secure(
-    user: CurrentUser,
-    Path(id): Path<String>,
-    State(state): State<Arc<AppState>>,
-    Json(notebook): Json<Notebook>,
-) -> Result<(StatusCode, Json<Notebook>), (StatusCode, String)> {
-    // Check permission
-    match check_notebook_permission(&state.db_pool, &user.user_id, &id).await {
-        Ok(perm) if perm.can_write() => {
-            tracing::info!("User {} updating notebook {}", user.user_id, id);
-
-            // Save notebook (same logic as before)
-            let path = notebook_file(&state, &id);
-            let ipynb = crate::files::to_ipynb(&notebook);
-            std::fs::write(
-                &path,
-                serde_json::to_string_pretty(&ipynb).unwrap_or_default(),
-            )
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            Ok((StatusCode::OK, Json(notebook)))
-        }
-        _ => {
-            tracing::warn!(
-                "User {} denied write access to notebook {}",
-                user.user_id,
-                id
-            );
-            Err((StatusCode::FORBIDDEN, "Access denied".to_string()))
-        }
-    }
-}
-
-/// Delete a notebook (requires owner permission)
-pub async fn delete_notebook_secure(
-    user: CurrentUser,
-    Path(id): Path<String>,
-    State(state): State<Arc<AppState>>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    // Check permission (only owner can delete)
-    match check_notebook_owner(&state.db_pool, &user.user_id, &id).await {
-        Ok(true) => {
-            tracing::info!("User {} deleting notebook {}", user.user_id, id);
-
-            let path = notebook_file(&state, &id);
-            std::fs::remove_file(&path)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            Ok(StatusCode::NO_CONTENT)
-        }
-        _ => {
-            tracing::warn!(
-                "User {} denied delete access to notebook {}",
-                user.user_id,
-                id
-            );
-            Err((
-                StatusCode::FORBIDDEN,
-                "Only owner can delete notebooks".to_string(),
-            ))
-        }
-    }
-}
-
-/// Execute a cell (requires write permission)
-pub async fn execute_cell_secure(
-    user: CurrentUser,
-    Path(notebook_id): Path<String>,
-    State(state): State<Arc<AppState>>,
-    Json(_req): Json<ExecuteCellRequest>,
-) -> Result<Json<ExecuteCellResponse>, (StatusCode, String)> {
-    // Check permission
-    match check_notebook_permission(&state.db_pool, &user.user_id, &notebook_id).await {
-        Ok(perm) if perm.can_write() => {
-            tracing::info!(
-                "User {} executing cell in notebook {}",
-                user.user_id,
-                notebook_id
-            );
-
-            // Execute cell (placeholder)
-            Ok(Json(ExecuteCellResponse {
-                execution_count: 0,
-                outputs: vec![],
-            }))
-        }
-        _ => {
-            tracing::warn!(
-                "User {} denied execution in notebook {}",
-                user.user_id,
-                notebook_id
-            );
-            Err((StatusCode::FORBIDDEN, "Access denied".to_string()))
-        }
-    }
-}
 
 #[derive(Serialize)]
 pub struct NotebookAccessInfo {

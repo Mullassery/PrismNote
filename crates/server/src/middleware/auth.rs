@@ -1,76 +1,193 @@
-use crate::enterprise_auth::{AuthenticatedUser, EnterpriseAuthManager, JWTClaims};
+use crate::enterprise_auth::{EnterpriseAuthManager, JWTClaims};
+use crate::AppState;
 use axum::{
     async_trait,
-    extract::FromRequestParts,
-    http::{request::Parts, StatusCode},
+    extract::{FromRequestParts, Request, State},
+    http::{header, request::Parts, HeaderMap, Method, StatusCode},
+    middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Serialize;
+use serde_json::json;
+use sqlx::SqlitePool;
 use std::io::Write;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-/// JWT Claims extracted from Authorization header
+/// The built-in user that requests without a token act as.
+pub const LOCAL_USER: &str = "local";
+/// The cookie that keeps a browser signed in.
+pub const COOKIE: &str = "prismnote_session";
+
+/// Who is making the request. Set by [`authenticate`].
 #[derive(Clone, Debug)]
 pub struct CurrentUser {
     pub user_id: String,
     pub email: String,
     pub roles: Vec<String>,
-    pub user: AuthenticatedUser,
+    /// `None` for the local user, who has no session.
+    pub session_id: Option<String>,
 }
 
-/// Error response for auth failures
-#[derive(Serialize)]
-pub struct AuthError {
-    pub error: String,
-    pub message: String,
-}
+impl CurrentUser {
+    fn local() -> Self {
+        CurrentUser {
+            user_id: LOCAL_USER.to_string(),
+            email: LOCAL_USER.to_string(),
+            roles: vec!["Admin".to_string()],
+            session_id: None,
+        }
+    }
 
-impl IntoResponse for AuthError {
-    fn into_response(self) -> Response {
-        (StatusCode::UNAUTHORIZED, Json(self)).into_response()
+    pub fn is_admin(&self) -> bool {
+        self.roles.iter().any(|r| r == "Admin")
     }
 }
 
-/// Axum extractor that validates JWT from Authorization header
 #[async_trait]
-impl<S> FromRequestParts<S> for CurrentUser
-where
-    S: Send + Sync,
-{
-    type Rejection = AuthError;
+impl<S: Send + Sync> FromRequestParts<S> for CurrentUser {
+    type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        // Extract Authorization header
-        let auth_header = parts
-            .headers
-            .get("Authorization")
-            .and_then(|h| h.to_str().ok())
-            .ok_or(AuthError {
-                error: "missing_auth_header".to_string(),
-                message: "Missing Authorization header".to_string(),
-            })?;
+        let user = parts.extensions.get::<CurrentUser>().cloned();
+        user.ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "Please sign in"))
+    }
+}
 
-        // Extract Bearer token
-        let token = auth_header.strip_prefix("Bearer ").ok_or(AuthError {
-            error: "invalid_auth_format".to_string(),
-            message: "Invalid Authorization format. Expected 'Bearer <token>'".to_string(),
-        })?;
+fn refuse(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
 
-        // Validate JWT token
-        let auth_manager = EnterpriseAuthManager::new(get_jwt_secret());
-        let (claims, user) = auth_manager.validate_jwt(token).map_err(|e| AuthError {
-            error: "invalid_token".to_string(),
-            message: format!("Token validation failed: {}", e),
-        })?;
+/// Whether every request needs an account: `PRISMNOTE_REQUIRE_LOGIN=1`.
+pub fn login_required() -> bool {
+    std::env::var("PRISMNOTE_REQUIRE_LOGIN")
+        .is_ok_and(|v| !matches!(v.trim().to_lowercase().as_str(), "" | "0" | "false" | "no"))
+}
 
-        Ok(CurrentUser {
-            user_id: claims.sub,
-            email: claims.email,
-            roles: claims.roles,
-            user,
-        })
+/// The user a token belongs to, if its session is still open. The role is
+/// read afresh, so changing it takes effect at once.
+pub async fn session_user(pool: &SqlitePool, claims: &JWTClaims) -> Option<CurrentUser> {
+    let (user_id, email, role): (String, String, String) = sqlx::query_as(
+        "SELECT u.user_id, u.email, u.role FROM sessions s JOIN users u ON u.user_id = s.user_id
+         WHERE s.session_id = ? AND u.user_id = ? AND s.is_active = 1 AND u.is_active = 1
+         AND julianday(s.expires_at) > julianday('now')",
+    )
+    .bind(&claims.sid)
+    .bind(&claims.sub)
+    .fetch_optional(pool)
+    .await
+    .ok()??;
+    Some(CurrentUser {
+        user_id,
+        email,
+        roles: vec![role],
+        session_id: Some(claims.sid.clone()),
+    })
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+}
+
+/// Work out who is asking, refuse those who must sign in first, and keep
+/// accounts out of notebooks that are not shared with them.
+pub async fn authenticate(
+    State(state): State<Arc<AppState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    // Paths here have no /api prefix: this runs inside the nested router.
+    let path = req.uri().path().to_string();
+    match identify(&state.db_pool, req.headers(), login_required()).await {
+        Ok(Some(user)) => {
+            if let Err(refused) = check_notebook_path(&state, &user, req.method(), &path).await {
+                return refused;
+            }
+            req.extensions_mut().insert(user);
+        }
+        Ok(None) if is_open(&path) => {}
+        Ok(None) => return refuse(StatusCode::UNAUTHORIZED, "Please sign in"),
+        Err(message) => return refuse(StatusCode::UNAUTHORIZED, message),
+    }
+    next.run(req).await
+}
+
+/// What can be reached without signing in when that is required.
+fn is_open(path: &str) -> bool {
+    matches!(
+        path,
+        "/auth/status" | "/auth/register" | "/auth/login" | "/auth/google" | "/auth/refresh"
+    )
+}
+
+/// `Ok(None)`: nobody, and signing in is required.
+async fn identify(
+    pool: &SqlitePool,
+    headers: &HeaderMap,
+    required: bool,
+) -> Result<Option<CurrentUser>, &'static str> {
+    let manager = EnterpriseAuthManager::new(get_jwt_secret());
+    // A token that was sent on purpose must be good, even if none is needed.
+    if let Some(value) = headers.get(header::AUTHORIZATION) {
+        let token = value.to_str().ok().and_then(|v| v.strip_prefix("Bearer "));
+        let claims = token.and_then(|t| manager.validate_jwt(t, "access").ok());
+        let user = match &claims {
+            Some(claims) => session_user(pool, claims).await,
+            None => None,
+        };
+        return user.map(Some).ok_or("Invalid or expired token");
+    }
+    if let Some(claims) = cookie_token(headers).and_then(|t| manager.validate_jwt(t, "cookie").ok())
+    {
+        if let Some(user) = session_user(pool, &claims).await {
+            return Ok(Some(user));
+        }
+    }
+    Ok((!required).then(CurrentUser::local))
+}
+
+/// For `/notebooks/<id>...`: refuse an account without access to it.
+async fn check_notebook_path(
+    state: &AppState,
+    user: &CurrentUser,
+    method: &Method,
+    path: &str,
+) -> Result<(), Response> {
+    let mut parts = path.trim_start_matches('/').split('/');
+    let id = match (parts.next(), parts.next()) {
+        (Some("notebooks"), Some(id)) if !id.is_empty() && id != "accessible" => id,
+        _ => return Ok(()),
+    };
+    if user.is_admin() {
+        return Ok(());
+    }
+    let id = urlencoding::decode(id)
+        .map_err(|_| refuse(StatusCode::BAD_REQUEST, "Invalid notebook id"))?;
+    let pool = &state.db_pool;
+    if crate::api::notebook_exists(state, &id) {
+        super::ownership::claim_for_local(pool, &id)
+            .await
+            .map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    }
+    let permission = super::check_notebook_permission(pool, &user.user_id, &id).await;
+    let whole = parts.next().is_none();
+    let allowed = permission.is_ok_and(|p| match *method {
+        Method::GET | Method::HEAD => p.can_read(),
+        Method::DELETE if whole => p.can_delete(),
+        _ => p.can_write(),
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(refuse(
+            StatusCode::FORBIDDEN,
+            "This notebook is not shared with you",
+        ))
     }
 }
 
@@ -136,71 +253,6 @@ fn stored_secret(path: &Path) -> std::io::Result<String> {
     read().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))
 }
 
-/// Extractor for optional authentication (doesn't fail if no token)
-#[derive(Clone, Debug)]
-pub struct OptionalCurrentUser(pub Option<CurrentUser>);
-
-#[async_trait]
-impl<S> FromRequestParts<S> for OptionalCurrentUser
-where
-    S: Send + Sync,
-{
-    type Rejection = AuthError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        // Try to extract current user, but don't fail if token is missing
-        let current_user = CurrentUser::from_request_parts(parts, state).await.ok();
-        Ok(OptionalCurrentUser(current_user))
-    }
-}
-
-/// Admin-only extractor: rejects (403) a signed-in user without the
-/// `Admin` role. It used to return `Ok` for everyone, so a handler that
-/// took it as a guard let any member through.
-pub struct RequireRole {
-    pub user: CurrentUser,
-    pub required_role: String,
-}
-
-#[async_trait]
-impl<S> FromRequestParts<S> for RequireRole
-where
-    S: Send + Sync,
-{
-    type Rejection = Response;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let user = CurrentUser::from_request_parts(parts, state)
-            .await
-            .map_err(IntoResponse::into_response)?;
-
-        if user.roles.iter().any(|r| r == "Admin") {
-            return Ok(RequireRole {
-                user,
-                required_role: "Admin".to_string(),
-            });
-        }
-        Err(RoleRejection.into_response())
-    }
-}
-
-/// Rejection for [`RequireRole`]: the user is signed in but not allowed.
-#[derive(Debug)]
-pub struct RoleRejection;
-
-impl IntoResponse for RoleRejection {
-    fn into_response(self) -> Response {
-        (
-            StatusCode::FORBIDDEN,
-            Json(AuthError {
-                error: "forbidden".to_string(),
-                message: "this needs the Admin role".to_string(),
-            }),
-        )
-            .into_response()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,50 +264,56 @@ mod tests {
     // runs tests concurrently.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    // The env lock is held across the extractor's await on purpose: it keeps
-    // the other JWT_SECRET tests out while this one reads the secret.
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn require_role_lets_only_admins_through() {
-        use crate::enterprise_auth::UserRole;
-        use axum::http::Request;
+    async fn tokens_work_only_while_their_session_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let pool = crate::db::init::initialize_database(path.to_str().unwrap())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users (user_id, email, password_hash, display_name) VALUES ('u', 'u@x', '', 'U')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sessions = crate::session::SessionManager::new(pool.clone());
+        let session = sessions.create_session("u", None, None).await.unwrap();
+        let claims = JWTClaims {
+            sub: "u".to_string(),
+            sid: session.session_id.clone(),
+            kind: "access".to_string(),
+            exp: 0,
+            iat: 0,
+        };
+        let user = session_user(&pool, &claims).await.unwrap();
+        assert!(!user.is_admin());
 
-        let token = {
-            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("JWT_SECRET", "test-secret-for-require-role");
-            let manager = EnterpriseAuthManager::new(get_jwt_secret());
-            move |roles: &[UserRole]| {
-                manager
-                    .generate_jwt("u1", "u1@example.com", roles)
-                    .unwrap()
-                    .access_token
-            }
+        // Nobody else's session will do.
+        let other = JWTClaims {
+            sub: "local".to_string(),
+            sid: session.session_id.clone(),
+            ..claims
         };
-        let status = |bearer: Option<String>| async move {
-            let mut builder = Request::builder().uri("/");
-            if let Some(t) = bearer {
-                builder = builder.header("Authorization", format!("Bearer {t}"));
-            }
-            let (mut parts, _) = builder.body(()).unwrap().into_parts();
-            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("JWT_SECRET", "test-secret-for-require-role");
-            match RequireRole::from_request_parts(&mut parts, &()).await {
-                Ok(r) => {
-                    assert_eq!(r.required_role, "Admin");
-                    StatusCode::OK
-                }
-                Err(resp) => resp.status(),
-            }
+        assert!(session_user(&pool, &other).await.is_none());
+        let claims = JWTClaims {
+            sub: "u".to_string(),
+            ..other
         };
-        assert_eq!(
-            status(Some(token(&[UserRole::Admin]))).await,
-            StatusCode::OK
-        );
-        assert_eq!(
-            status(Some(token(&[UserRole::Member]))).await,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(status(None).await, StatusCode::UNAUTHORIZED);
+        sessions.revoke_session(&session.session_id).await.unwrap();
+        assert!(session_user(&pool, &claims).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn no_token_means_the_owner_unless_sign_in_is_required() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let none = HeaderMap::new();
+        let user = identify(&pool, &none, false).await.unwrap().unwrap();
+        assert!(user.is_admin() && user.user_id == LOCAL_USER);
+        assert!(identify(&pool, &none, true).await.unwrap().is_none());
+
+        let mut bad = HeaderMap::new();
+        bad.insert(header::AUTHORIZATION, "Bearer nonsense".parse().unwrap());
+        assert!(identify(&pool, &bad, false).await.is_err());
+        assert!(is_open("/auth/login") && !is_open("/fs/read") && !is_open("/auth/me"));
     }
 
     #[test]

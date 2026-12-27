@@ -35,6 +35,21 @@ impl NotebookPermission {
     }
 }
 
+/// Record that a notebook made without signing in belongs to `local`, so that
+/// no other account can claim it. Does nothing if it already has an owner.
+pub async fn claim_for_local(pool: &SqlitePool, notebook_id: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO notebooks (notebook_id, owner_id, title) VALUES (?1, 'local', ?1)
+         ON CONFLICT(notebook_id) DO NOTHING",
+    )
+    .bind(notebook_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Administrators count as the owner of every notebook.
+///
 /// Check if `user_id` owns `notebook_id`, against the real `notebooks`
 /// table (previously this always returned `Ok(true)`, meaning any
 /// authenticated user was treated as the owner of any notebook).
@@ -54,6 +69,15 @@ pub async fn check_notebook_owner(
     user_id: &str,
     notebook_id: &str,
 ) -> Result<bool, String> {
+    let admin: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM users WHERE user_id = ? AND role = 'Admin' AND is_active = 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("failed to check the user's role: {e}"))?;
+    let admin = admin.is_some();
+
     let existing: Option<String> =
         sqlx::query_scalar("SELECT owner_id FROM notebooks WHERE notebook_id = ?")
             .bind(notebook_id)
@@ -62,7 +86,7 @@ pub async fn check_notebook_owner(
             .map_err(|e| format!("failed to check notebook ownership: {e}"))?;
 
     if let Some(owner_id) = existing {
-        return Ok(owner_id == user_id);
+        return Ok(admin || owner_id == user_id);
     }
 
     // No ownership record yet: lazily claim it for this user.
@@ -90,7 +114,7 @@ pub async fn check_notebook_owner(
             .await
             .map_err(|e| format!("failed to verify notebook ownership: {e}"))?;
 
-    Ok(owner_id.as_deref() == Some(user_id))
+    Ok(admin || owner_id.as_deref() == Some(user_id))
 }
 
 /// Check `user_id`'s permission level for `notebook_id` against the real
@@ -127,6 +151,10 @@ mod tests {
 
     async fn test_pool() -> SqlitePool {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE users (user_id TEXT, role TEXT, is_active INT)")
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query(
             "CREATE TABLE notebooks (
                 notebook_id TEXT PRIMARY KEY NOT NULL,

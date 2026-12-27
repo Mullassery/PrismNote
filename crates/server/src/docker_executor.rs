@@ -407,9 +407,9 @@ impl DockerExecutor {
         // `ls -la --time-style=+%Y-%m-%dT%H:%M:%S` gives a stable,
         // parseable format across the GNU coreutils present in common
         // sandbox base images (debian/ubuntu-derived).
-        let list_cmd = format!("ls -la --time-style=+%Y-%m-%dT%H:%M:%S {path}");
+        let format = "--time-style=+%Y-%m-%dT%H:%M:%S";
         let (code, stdout, stderr) = self
-            .run(&["exec", container_id, "sh", "-c", &list_cmd])
+            .run(&["exec", "--", container_id, "ls", "-la", format, "--", path])
             .await?;
         if code != 0 {
             return Err(format!("failed to list '{path}' in container: {stderr}"));
@@ -446,7 +446,9 @@ impl DockerExecutor {
         container_id: &str,
         path: &str,
     ) -> Result<String, String> {
-        let (code, stdout, stderr) = self.run(&["exec", container_id, "cat", path]).await?;
+        let (code, stdout, stderr) = self
+            .run(&["exec", "--", container_id, "cat", "--", path])
+            .await?;
         if code != 0 {
             return Err(format!("failed to read '{path}' from container: {stderr}"));
         }
@@ -459,17 +461,19 @@ impl DockerExecutor {
         path: &str,
         content: String,
     ) -> Result<(), String> {
-        // Stream the content over stdin to `sh -c 'cat > path'` rather than
-        // interpolating it into a shell command (avoids quoting/injection
-        // issues entirely).
+        // The content goes over stdin and the path as an argument, so neither
+        // is read as shell code.
         let mut command = Command::new("docker");
         command.args([
             "exec",
             "-i",
+            "--",
             container_id,
             "sh",
             "-c",
-            &format!("cat > {path}"),
+            "cat > \"$1\"",
+            "sh",
+            path,
         ]);
         if self.docker_host != DEFAULT_DOCKER_HOST {
             command.env("DOCKER_HOST", &self.docker_host);

@@ -153,3 +153,10 @@ CREATE INDEX IF NOT EXISTS idx_saved_queries_user_id ON saved_queries(user_id);
 CREATE INDEX IF NOT EXISTS idx_saved_queries_is_favorite ON saved_queries(is_favorite);
 CREATE INDEX IF NOT EXISTS idx_saved_queries_created_at ON saved_queries(created_at);
 CREATE INDEX IF NOT EXISTS idx_saved_queries_last_used ON saved_queries(last_used);
+
+-- The person at this computer, who needs no sign-in, and whoever fails to
+-- sign in. Neither has a password, so neither can be signed in to.
+INSERT OR IGNORE INTO users (user_id, email, password_hash, display_name, role)
+    VALUES ('local', 'local', '', 'You', 'Admin');
+INSERT OR IGNORE INTO users (user_id, email, password_hash, display_name, role, is_active)
+    VALUES ('unknown', 'unknown', '', 'Unknown', 'Guest', 0);
