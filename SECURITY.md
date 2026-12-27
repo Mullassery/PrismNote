@@ -74,13 +74,13 @@ exist yet.
   environment variable was unset. Three JWT-issuing call sites in `api.rs`
   (`auth_register`, `auth_login`, Google OAuth login) additionally
   hardcoded `"default-secret"` directly, bypassing `JWT_SECRET` entirely
-  even when it *was* set. Both are fixed: `get_jwt_secret()` now panics
-  with a clear message if `JWT_SECRET` is unset (checked once at server
-  startup, so a misconfigured deployment fails immediately rather than
-  serving forgeable tokens), and all JWT-issuing call sites use
-  `get_jwt_secret()` instead of a hardcoded literal. Set `JWT_SECRET` to a
-  strong, random value (e.g. `openssl rand -hex 32`) before starting the
-  server.
+  even when it *was* set. Both are fixed: all JWT-issuing call sites use
+  `get_jwt_secret()`, which has no hardcoded value. If `JWT_SECRET` is
+  unset, the server generates a random secret on first run and stores it in
+  `~/.prismnote/jwt_secret`, readable only by its owner. (It first refused to
+  start instead, which made a plain `pip install prismnote` unusable.) To
+  manage the secret yourself, set `JWT_SECRET` to a strong, random value
+  (e.g. `openssl rand -hex 32`).
 
 ### Known-vulnerable dependencies (`npm audit` in `frontend/`)
 

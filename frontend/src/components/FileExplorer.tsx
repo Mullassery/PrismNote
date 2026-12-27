@@ -16,12 +16,9 @@ import {
   Minus,
   ChevronDown,
 } from 'lucide-react'
-import { useWorkspace } from '../hooks/useWorkspace'
-import { getNotebookState, getReduxDispatch } from '../hooks/useNotebookRedux'
-import { setNotebooks } from '../store/notebookSlice'
+import { openNotebookHandle, useWorkspace } from '../hooks/useWorkspace'
 import { useFontSize } from '../hooks/useFontSize'
 import ServerExplorer from './ServerExplorer'
-import { isIpynbRaw, type Cell, type Notebook } from '../types/notebook'
 
 type Entry =
   | { name: string; kind: 'file'; handle: FileSystemFileHandle }
@@ -67,27 +64,6 @@ async function readDir(handle: FileSystemDirectoryHandle): Promise<Entry[]> {
   return items
 }
 
-// load an opened .ipynb directly into the notebook store (no backend needed)
-function loadIpynb(name: string, data: unknown) {
-  if (!isIpynbRaw(data)) return
-  const cells: Cell[] = (data.cells ?? []).map((c, i) => ({
-    id: `${name}-${i}`,
-    cell_type: c.cell_type ?? 'code',
-    source: c.source ?? [],
-    outputs: c.outputs ?? [],
-    execution_count: null,
-    metadata: c.metadata ?? {},
-  }))
-  const nb: Notebook = { id: `local-${name}`, name: name.replace(/\.ipynb$/, ''), cells, metadata: data.metadata ?? {} }
-  const dispatch = getReduxDispatch()
-  const state = getNotebookState()
-  dispatch(setNotebooks({
-    notebooks: [...state.notebooks.filter((n) => n.id !== nb.id), nb],
-    currentNotebookId: nb.id,
-    currentNotebook: nb,
-  }))
-}
-
 type MenuState = { x: number; y: number; entry: Entry; parent: FileSystemDirectoryHandle | null } | null
 
 export default function FileExplorer() {
@@ -117,12 +93,7 @@ export default function FileExplorer() {
     // union also includes FileSystemDirectoryHandle, which has no
     // `.getFile()`) — previously unchecked under `handle: any`.
     if (e.kind === 'file' && e.name.endsWith('.ipynb')) {
-      const file = await e.handle.getFile()
-      try {
-        loadIpynb(e.name, JSON.parse(await file.text()))
-      } catch {
-        /* not a valid notebook */
-      }
+      await openNotebookHandle(e.handle)
     }
   }
 

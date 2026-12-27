@@ -60,7 +60,7 @@ function WidgetControl({ spec, onChange }: { spec: WidgetSpec; onChange?: (name:
 
 function ErrorOutput({ output }: { output: CellOutput }) {
   const [showTrace, setShowTrace] = useState(false)
-  const raw = Array.isArray(output.traceback)
+  const raw = output.traceback?.length
     ? output.traceback.join('\n')
     : Array.isArray(output.text)
     ? output.text.join('')

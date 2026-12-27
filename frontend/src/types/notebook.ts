@@ -68,6 +68,8 @@ export interface Notebook {
   name: string
   cells: Cell[]
   metadata: Record<string, unknown>
+  /** PrismNote's own settings, kept under `metadata.prismnote` in the file. */
+  prismnote_metadata?: Record<string, unknown> | null
 }
 
 /** `Cell.source` is stored as an array of line-chunks (so edits round-trip
@@ -95,11 +97,12 @@ export function isDataFrame(value: unknown): value is DataFrame {
 }
 
 /** Shape of a raw `.ipynb` file as read from / written to disk (nbformat).
- * Deliberately looser than `Cell`/`Notebook` (all fields optional, no `id`)
+ * Deliberately looser than `Cell`/`Notebook` (all fields optional, no notebook `id`)
  * since it's parsed from a file the user picked — it may be hand-edited,
  * from an older nbformat version, or just malformed. Callers that build a
  * `Notebook` from this should treat every field as possibly absent. */
 export interface IpynbCellRaw {
+  id?: string
   cell_type?: 'code' | 'markdown'
   source?: string[] | string
   outputs?: CellOutput[]

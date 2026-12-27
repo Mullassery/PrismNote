@@ -25,37 +25,31 @@ pub struct CreateNotebookRequest {
     pub name: String,
 }
 
+/// The file behind a notebook id, or an unreadable path when the id is not one
+/// a notebook can have (so every caller answers "not found").
+fn notebook_file(state: &AppState, id: &str) -> std::path::PathBuf {
+    crate::files::notebook_path(&state.notebooks_dir, id).unwrap_or_default()
+}
+
+fn write_notebook(path: &std::path::Path, notebook: &Notebook) -> std::io::Result<()> {
+    std::fs::write(
+        path,
+        serde_json::to_string_pretty(&crate::files::to_ipynb(notebook))?,
+    )
+}
+
 pub async fn list_notebooks(State(state): State<Arc<AppState>>) -> Json<NotebookList> {
-    let dir = &state.notebooks_dir;
-    let mut notebooks = Vec::new();
-
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if let Ok(metadata) = entry.metadata() {
-                if metadata.is_file() {
-                    let path = entry.path();
-                    if path.extension().map_or(false, |ext| ext == "ipynb") {
-                        if let Ok(content) = std::fs::read_to_string(&path) {
-                            if let Ok(ipynb) = serde_json::from_str::<serde_json::Value>(&content) {
-                                if let Ok(nb) = crate::files::from_ipynb(ipynb) {
-                                    notebooks.push(nb);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    notebooks.sort_by(|a, b| a.name.cmp(&b.name));
+    let notebooks = crate::files::list_notebooks(&state.notebooks_dir)
+        .into_iter()
+        .map(|(_, notebook)| notebook)
+        .collect();
     Json(NotebookList { notebooks })
 }
 
 pub async fn create_notebook(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateNotebookRequest>,
-) -> (StatusCode, Json<Notebook>) {
+) -> Result<(StatusCode, Json<Notebook>), (StatusCode, Json<serde_json::Value>)> {
     let id = Uuid::new_v4().to_string();
     let notebook = Notebook {
         id: id.clone(),
@@ -68,30 +62,28 @@ pub async fn create_notebook(
         }),
     };
 
-    let path = format!("{}/{}.ipynb", state.notebooks_dir, id);
-    let ipynb = crate::files::to_ipynb(&notebook);
-    let _ = std::fs::write(
-        &path,
-        serde_json::to_string_pretty(&ipynb).unwrap_or_default(),
-    );
+    write_notebook(&notebook_file(&state, &id), &notebook).map_err(save_failed)?;
+    Ok((StatusCode::CREATED, Json(notebook)))
+}
 
-    (StatusCode::CREATED, Json(notebook))
+fn save_failed(e: std::io::Error) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": format!("could not save the notebook: {e}") })),
+    )
 }
 
 pub async fn get_notebook(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Option<Notebook>>) {
-    let path = format!("{}/{}.ipynb", state.notebooks_dir, id);
-    match std::fs::read_to_string(&path) {
-        Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
-            Ok(ipynb) => match crate::files::from_ipynb(ipynb) {
-                Ok(nb) => (StatusCode::OK, Json(Some(nb))),
-                Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(None)),
-            },
-            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(None)),
-        },
-        Err(_) => (StatusCode::NOT_FOUND, Json(None)),
+    let path = notebook_file(&state, &id);
+    if !path.is_file() {
+        return (StatusCode::NOT_FOUND, Json(None));
+    }
+    match crate::files::read_notebook(&path, &id) {
+        Ok(nb) => (StatusCode::OK, Json(Some(nb))),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(None)),
     }
 }
 
@@ -99,8 +91,7 @@ pub async fn delete_notebook(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> StatusCode {
-    let path = format!("{}/{}.ipynb", state.notebooks_dir, id);
-    match std::fs::remove_file(&path) {
+    match std::fs::remove_file(notebook_file(&state, &id)) {
         Ok(_) => StatusCode::NO_CONTENT,
         Err(_) => StatusCode::NOT_FOUND,
     }
@@ -115,17 +106,9 @@ pub async fn update_notebook(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(req): Json<UpdateNotebookRequest>,
-) -> (StatusCode, Json<Notebook>) {
-    let path = format!("{}/{}.ipynb", state.notebooks_dir, id);
-    let ipynb = crate::files::to_ipynb(&req.notebook);
-
-    match std::fs::write(
-        &path,
-        serde_json::to_string_pretty(&ipynb).unwrap_or_default(),
-    ) {
-        Ok(_) => (StatusCode::OK, Json(req.notebook)),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(req.notebook)),
-    }
+) -> Result<Json<Notebook>, (StatusCode, Json<serde_json::Value>)> {
+    write_notebook(&notebook_file(&state, &id), &req.notebook).map_err(save_failed)?;
+    Ok(Json(req.notebook))
 }
 
 /// Interrupt the currently running cell in this notebook's kernel by sending
@@ -246,6 +229,7 @@ fn value_to_output(out: serde_json::Value) -> Output {
         Some(serde_json::Value::String(s)) => Some(vec![s.clone()]),
         _ => None,
     };
+    let field = |key: &str| out.get(key).and_then(|v| v.as_str()).map(String::from);
     Output {
         output_type: out
             .get("output_type")
@@ -255,6 +239,15 @@ fn value_to_output(out: serde_json::Value) -> Output {
         data: out.get("data").cloned(),
         text,
         metadata: out.get("metadata").cloned(),
+        name: field("name"),
+        ename: field("ename"),
+        evalue: field("evalue"),
+        traceback: out.get("traceback").and_then(|v| {
+            v.as_array()?
+                .iter()
+                .map(|line| line.as_str().map(String::from))
+                .collect()
+        }),
     }
 }
 
@@ -269,10 +262,10 @@ pub async fn execute_cell(
         c
     } else {
         // Fallback: load the notebook from disk and look the cell up by id.
-        let path = format!("{}/{}.ipynb", state.notebooks_dir, id);
+        let path = notebook_file(&state, &id);
         let notebook = match std::fs::read_to_string(&path) {
             Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
-                Ok(ipynb) => match crate::files::from_ipynb(ipynb) {
+                Ok(ipynb) => match crate::files::from_ipynb(ipynb, &id) {
                     Ok(nb) => nb,
                     Err(_) => {
                         return (
@@ -353,12 +346,11 @@ pub async fn execute_cell(
                     execution_count: 0,
                     outputs: vec![Output {
                         output_type: "error".to_string(),
-                        data: None,
                         text: Some(vec![
                             "Kernel not available. Install ipykernel: pip install ipykernel"
                                 .to_string(),
                         ]),
-                        metadata: None,
+                        ..Default::default()
                     }],
                 }),
             )
@@ -368,83 +360,82 @@ pub async fn execute_cell(
     let k = &mut *kernel;
     {
         // Route the cell by its leading magic (Zeppelin-style interpreters).
-            let (magic, body) = parse_magic(&code);
+        let (magic, body) = parse_magic(&code);
 
-            // Live-output streaming: forward stdout chunks to WS clients tagged
-            // with this cell id. Additive — the response below is authoritative.
-            let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<String>();
-            {
-                let btx = state.stream_tx.clone();
-                let cid = req.cell_id.clone();
-                tokio::spawn(async move {
-                    while let Some(chunk) = srx.recv().await {
-                        let _ = btx.send(json!({ "cell_id": cid, "text": chunk }).to_string());
-                    }
-                });
-            }
+        // Live-output streaming: forward stdout chunks to WS clients tagged
+        // with this cell id. Additive — the response below is authoritative.
+        let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        {
+            let btx = state.stream_tx.clone();
+            let cid = req.cell_id.clone();
+            tokio::spawn(async move {
+                while let Some(chunk) = srx.recv().await {
+                    let _ = btx.send(json!({ "cell_id": cid, "text": chunk }).to_string());
+                }
+            });
+        }
 
-            let result = match magic {
-                Magic::Sql => {
-                    // SECURITY: Validate SQL query before execution to prevent injection
-                    if let Err(e) = crate::query_validator::QueryValidator::validate(&body) {
-                        let error_msg = format!("SQL query validation failed: {}", e);
-                        Ok(vec![serde_json::json!({
-                            "output_type": "error",
-                            "ename": "ValidationError",
-                            "evalue": error_msg,
-                            "traceback": []
-                        })])
-                    } else {
-                        // Run SQL in-process via DuckDB inside the shared Python kernel.
-                        // DuckDB can query pandas DataFrames defined in other cells by
-                        // name, so `%sql SELECT * FROM my_df` just works. Result is a
-                        // DataFrame -> renders as an HTML table (chartable downstream).
-                        let q = serde_json::to_string(&body).unwrap_or_else(|_| "\"\"".to_string());
-                        let py = format!(
+        let result = match magic {
+            Magic::Sql => {
+                // SECURITY: Validate SQL query before execution to prevent injection
+                if let Err(e) = crate::query_validator::QueryValidator::validate(&body) {
+                    let error_msg = format!("SQL query validation failed: {}", e);
+                    Ok(vec![serde_json::json!({
+                        "output_type": "error",
+                        "ename": "ValidationError",
+                        "evalue": error_msg,
+                        "traceback": []
+                    })])
+                } else {
+                    // Run SQL in-process via DuckDB inside the shared Python kernel.
+                    // DuckDB can query pandas DataFrames defined in other cells by
+                    // name, so `%sql SELECT * FROM my_df` just works. Result is a
+                    // DataFrame -> renders as an HTML table (chartable downstream).
+                    let q = serde_json::to_string(&body).unwrap_or_else(|_| "\"\"".to_string());
+                    let py = format!(
                             "try:\n    import duckdb as _ddb\nexcept ImportError:\n    raise ImportError('%sql needs DuckDB — install it: pip install duckdb')\n_ddb.sql({}).df()",
                             q
                         );
-                        match k.execute(&py).await {
-                            Ok((_s, o)) => Ok(o),
-                            Err(e) => Err(e),
-                        }
+                    match k.execute(&py).await {
+                        Ok((_s, o)) => Ok(o),
+                        Err(e) => Err(e),
                     }
                 }
-                Magic::Shell => run_shell_cell(&body).await,
-                Magic::Markdown => Ok(vec![serde_json::json!({
-                    "output_type": "display_data",
-                    "data": {"text/markdown": body},
-                    "metadata": {},
-                })]),
-                Magic::Python => match k.execute_streaming(&body, Some(stx)).await {
-                    Ok((_stdout, outputs)) => Ok(outputs),
-                    Err(e) => Err(e),
-                },
-            };
-
-            match result {
-                Ok(outputs) => {
-                    let response = ExecuteCellResponse {
-                        execution_count: k.execution_count(),
-                        outputs: outputs.into_iter().map(value_to_output).collect(),
-                    };
-                    (StatusCode::OK, Json(response))
-                }
-                Err(e) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(ExecuteCellResponse {
-                        execution_count: 1,
-                        outputs: vec![Output {
-                            output_type: "error".to_string(),
-                            data: None,
-                            text: Some(vec![e.to_string()]),
-                            metadata: None,
-                        }],
-                    }),
-                ),
             }
+            Magic::Shell => run_shell_cell(&body).await,
+            Magic::Markdown => Ok(vec![serde_json::json!({
+                "output_type": "display_data",
+                "data": {"text/markdown": body},
+                "metadata": {},
+            })]),
+            Magic::Python => match k.execute_streaming(&body, Some(stx)).await {
+                Ok((_stdout, outputs)) => Ok(outputs),
+                Err(e) => Err(e),
+            },
+        };
+
+        match result {
+            Ok(outputs) => {
+                let response = ExecuteCellResponse {
+                    execution_count: k.execution_count(),
+                    outputs: outputs.into_iter().map(value_to_output).collect(),
+                };
+                (StatusCode::OK, Json(response))
+            }
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(ExecuteCellResponse {
+                    execution_count: 1,
+                    outputs: vec![Output {
+                        output_type: "error".to_string(),
+                        text: Some(vec![e.to_string()]),
+                        ..Default::default()
+                    }],
+                }),
+            ),
         }
     }
+}
 
 #[derive(serde::Deserialize)]
 pub struct TerminalRequest {
@@ -864,7 +855,7 @@ pub async fn fs_rename(Json(req): Json<FsRenameReq>) -> (StatusCode, Json<serde_
     let from = std::path::Path::new(&req.path);
     let to = from.with_file_name(&req.new_name);
     let path = to.to_string_lossy().to_string();
-    fs_ok(std::fs::rename(from, &to), path)
+    fs_ok(rename_new(from, &to), path)
 }
 
 pub async fn fs_delete(Json(req): Json<FsPathReq>) -> (StatusCode, Json<serde_json::Value>) {
@@ -893,10 +884,48 @@ fn dest_in(from: &str, to_dir: &str) -> std::path::PathBuf {
     std::path::Path::new(to_dir).join(name)
 }
 
+fn fs_error(message: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, message)
+}
+
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Rename that never replaces something else. Renaming a file to itself is
+/// allowed, so changing only the case of a name works on macOS and Windows.
+fn rename_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    if to.symlink_metadata().is_ok() && !same_file(from, to) {
+        return Err(fs_error(format!("{} already exists", to.display())));
+    }
+    std::fs::rename(from, to)
+}
+
+/// `to`, or the first free `name copy`, `name copy 2`, ... beside it.
+fn free_copy_name(to: std::path::PathBuf) -> std::path::PathBuf {
+    if to.symlink_metadata().is_err() {
+        return to;
+    }
+    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().to_string();
+    let (stem, ext) = if to.is_dir() {
+        (part(to.file_name()), String::new())
+    } else {
+        let ext = to.extension().map(|e| format!(".{}", e.to_string_lossy()));
+        (part(to.file_stem()), ext.unwrap_or_default())
+    };
+    (1..)
+        .map(|n| match n {
+            1 => to.with_file_name(format!("{stem} copy{ext}")),
+            n => to.with_file_name(format!("{stem} copy {n}{ext}")),
+        })
+        .find(|candidate| candidate.symlink_metadata().is_err())
+        .unwrap_or(to)
+}
+
 pub async fn fs_move(Json(req): Json<FsMoveReq>) -> (StatusCode, Json<serde_json::Value>) {
     let to = dest_in(&req.from, &req.to_dir);
     let path = to.to_string_lossy().to_string();
-    fs_ok(std::fs::rename(&req.from, &to), path)
+    fs_ok(rename_new(std::path::Path::new(&req.from), &to), path)
 }
 
 fn copy_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
@@ -912,10 +941,68 @@ fn copy_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Resu
     }
 }
 
+/// Copy `from` into `to_dir`, never over anything already there. Returns the
+/// path of the copy.
+fn copy_into(from: &str, to_dir: &str) -> std::io::Result<std::path::PathBuf> {
+    let src = std::path::Path::new(from).canonicalize()?;
+    if src.is_dir()
+        && std::path::Path::new(to_dir)
+            .canonicalize()?
+            .starts_with(&src)
+    {
+        return Err(fs_error("cannot copy a folder into itself".to_string()));
+    }
+    let to = free_copy_name(dest_in(from, to_dir));
+    copy_recursive(&src, &to)?;
+    Ok(to)
+}
+
 pub async fn fs_copy(Json(req): Json<FsMoveReq>) -> (StatusCode, Json<serde_json::Value>) {
-    let to = dest_in(&req.from, &req.to_dir);
-    let path = to.to_string_lossy().to_string();
-    fs_ok(copy_recursive(std::path::Path::new(&req.from), &to), path)
+    match copy_into(&req.from, &req.to_dir) {
+        Ok(to) => fs_ok(Ok(()), to.to_string_lossy().to_string()),
+        Err(e) => fs_ok(Err(e), String::new()),
+    }
+}
+
+#[cfg(test)]
+mod fs_tests {
+    use super::*;
+    use std::fs::{read_to_string, write};
+
+    #[test]
+    fn copying_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, file) = (dir.path(), dir.path().join("data.csv"));
+        write(&file, "original").unwrap();
+        let copy = || copy_into(file.to_str().unwrap(), d.to_str().unwrap()).unwrap();
+        assert_eq!(copy(), d.join("data copy.csv"));
+        assert_eq!(copy(), d.join("data copy 2.csv"));
+        assert_eq!(read_to_string(&file).unwrap(), "original");
+        assert_eq!(read_to_string(d.join("data copy.csv")).unwrap(), "original");
+    }
+
+    #[test]
+    fn a_folder_cannot_be_copied_into_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let from = dir.path().to_str().unwrap();
+        assert!(copy_into(from, sub.to_str().unwrap()).is_err());
+        assert!(copy_into(from, from).is_err());
+    }
+
+    #[test]
+    fn moving_and_renaming_never_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        write(&a, "A").unwrap();
+        write(&b, "B").unwrap();
+        assert!(rename_new(&a, &b).is_err());
+        assert_eq!(read_to_string(&b).unwrap(), "B");
+        rename_new(&a, &a).unwrap();
+        rename_new(&a, &dir.path().join("c")).unwrap();
+        assert!(!a.exists());
+    }
 }
 
 pub async fn fs_upload(Json(req): Json<FsUploadReq>) -> (StatusCode, Json<serde_json::Value>) {
@@ -2115,7 +2202,7 @@ pub async fn ignore_library(
     Path(id): Path<String>,
     Json(req): Json<crate::library_advisor::IgnoreLibraryRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let path = format!("{}/{}.ipynb", state.notebooks_dir, id);
+    let path = notebook_file(&state, &id);
 
     match std::fs::read_to_string(&path) {
         Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
@@ -2168,7 +2255,7 @@ pub async fn get_ignored_libraries(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let path = format!("{}/{}.ipynb", state.notebooks_dir, id);
+    let path = notebook_file(&state, &id);
 
     match std::fs::read_to_string(&path) {
         Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
@@ -3146,7 +3233,7 @@ async fn read_notebook_or_error(
     state: &Arc<AppState>,
     notebook_id: &str,
 ) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
-    let path = format!("{}/{}.ipynb", state.notebooks_dir, notebook_id);
+    let path = notebook_file(state, notebook_id);
     tokio::fs::read_to_string(&path).await.map_err(|e| {
         (
             StatusCode::NOT_FOUND,
@@ -3260,7 +3347,7 @@ pub async fn pull_from_github(
         (repo, content)
     };
 
-    let path = format!("{}/{}.ipynb", state.notebooks_dir, notebook_id);
+    let path = notebook_file(&state, &notebook_id);
     if let Err(e) = tokio::fs::write(&path, content).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4137,53 +4224,33 @@ pub async fn search_notebooks(
     let start = std::time::Instant::now();
 
     // Load all notebooks
-    let dir = &state.notebooks_dir;
     let mut all_items = Vec::new();
-
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if let Ok(metadata) = entry.metadata() {
-                if metadata.is_file() {
-                    let path = entry.path();
-                    if path.extension().map_or(false, |ext| ext == "ipynb") {
-                        if let Ok(content) = std::fs::read_to_string(&path) {
-                            if let Ok(ipynb) = serde_json::from_str::<serde_json::Value>(&content) {
-                                if let Ok(nb) = crate::files::from_ipynb(ipynb) {
-                                    // Add notebook itself
-                                    all_items.push(crate::search_engine::SearchableItem {
-                                        id: nb.id.clone(),
-                                        title: nb.name.clone(),
-                                        category: crate::search_engine::SearchCategory::Notebook,
-                                        content: format!("Notebook: {}", nb.name),
-                                        context: None,
-                                        path: Some(path.to_string_lossy().to_string()),
-                                        timestamp: Some(chrono::Utc::now()),
-                                    });
-
-                                    // Add cell contents
-                                    for (idx, cell) in nb.cells.iter().enumerate() {
-                                        let cell_content = cell.source.join("");
-                                        if !cell_content.is_empty() {
-                                            all_items.push(crate::search_engine::SearchableItem {
-                                                id: format!("{}-cell-{}", nb.id, idx),
-                                                title: format!("Cell {} in {}", idx + 1, nb.name),
-                                                category: if cell.cell_type == "code" {
-                                                    crate::search_engine::SearchCategory::Notebook
-                                                } else {
-                                                    crate::search_engine::SearchCategory::Notebook
-                                                },
-                                                content: cell_content,
-                                                context: Some(nb.name.clone()),
-                                                path: Some(path.to_string_lossy().to_string()),
-                                                timestamp: Some(chrono::Utc::now()),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    for (path, nb) in crate::files::list_notebooks(&state.notebooks_dir) {
+        let path = path.to_string_lossy().to_string();
+        let item = |id, title, content, context| crate::search_engine::SearchableItem {
+            id,
+            title,
+            category: crate::search_engine::SearchCategory::Notebook,
+            content,
+            context,
+            path: Some(path.clone()),
+            timestamp: Some(chrono::Utc::now()),
+        };
+        all_items.push(item(
+            nb.id.clone(),
+            nb.name.clone(),
+            format!("Notebook: {}", nb.name),
+            None,
+        ));
+        for (idx, cell) in nb.cells.iter().enumerate() {
+            let content = cell.source.join("");
+            if !content.is_empty() {
+                all_items.push(item(
+                    format!("{}-cell-{}", nb.id, idx),
+                    format!("Cell {} in {}", idx + 1, nb.name),
+                    content,
+                    Some(nb.name.clone()),
+                ));
             }
         }
     }
@@ -4706,10 +4773,10 @@ pub async fn get_notebook_secure(
             tracing::info!("User {} reading notebook {}", user.user_id, id);
 
             // Fetch notebook (same logic as before)
-            let path = format!("{}/{}.ipynb", state.notebooks_dir, id);
+            let path = notebook_file(&state, &id);
             match std::fs::read_to_string(&path) {
                 Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
-                    Ok(ipynb) => match crate::files::from_ipynb(ipynb) {
+                    Ok(ipynb) => match crate::files::from_ipynb(ipynb, &id) {
                         Ok(nb) => Ok((StatusCode::OK, Json(Some(nb)))),
                         Err(_) => Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(None))),
                     },
@@ -4738,7 +4805,7 @@ pub async fn update_notebook_secure(
             tracing::info!("User {} updating notebook {}", user.user_id, id);
 
             // Save notebook (same logic as before)
-            let path = format!("{}/{}.ipynb", state.notebooks_dir, id);
+            let path = notebook_file(&state, &id);
             let ipynb = crate::files::to_ipynb(&notebook);
             std::fs::write(
                 &path,
@@ -4770,7 +4837,7 @@ pub async fn delete_notebook_secure(
         Ok(true) => {
             tracing::info!("User {} deleting notebook {}", user.user_id, id);
 
-            let path = format!("{}/{}.ipynb", state.notebooks_dir, id);
+            let path = notebook_file(&state, &id);
             std::fs::remove_file(&path)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 

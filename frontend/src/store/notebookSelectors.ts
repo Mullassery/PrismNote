@@ -22,3 +22,11 @@ export const selectLibrarySuggestions = (state: RootState) => state.notebook.lib
 export const selectSuggestionsIntent = (state: RootState) => state.notebook.suggestionsIntent
 export const selectSuggestionsSummary = (state: RootState) => state.notebook.suggestionsSummary
 export const selectSuggestionsLoading = (state: RootState) => state.notebook.suggestionsLoading
+export const selectLibrary = (state: RootState) => state.notebook.library
+
+/** Whether an open notebook differs from what was last loaded or saved. */
+export const hasUnsavedChanges = (state: RootState, id: string) => {
+  const { currentNotebook, notebooks, saved } = state.notebook
+  const notebook = currentNotebook?.id === id ? currentNotebook : notebooks.find((n) => n.id === id)
+  return notebook !== undefined && notebook !== saved[id]
+}

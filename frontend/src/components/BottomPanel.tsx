@@ -1,3 +1,4 @@
+import { notebookUrl } from '../lib/ipynb'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   TerminalSquare, ListChecks, ChevronDown, X, Minus, Plus, Variable, RefreshCw, Table2, List, GitBranch, Sparkles,
@@ -118,7 +119,7 @@ export default function BottomPanel({
     }
     setVarsLoading(true)
     try {
-      const r = await fetch(`/api/notebooks/${currentNotebook.id}/kernel/variables`)
+      const r = await fetch(`${notebookUrl(currentNotebook.id)}/kernel/variables`)
       const d = await r.json()
       setVariables(d.variables ?? [])
     } catch {

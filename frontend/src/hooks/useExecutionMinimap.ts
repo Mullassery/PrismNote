@@ -66,8 +66,10 @@ export const useExecutionMinimapStore = create<ExecutionMinimapStore>((set, get)
     set({ cellExecutionStates: new Map() })
   },
 
+  // Used as a store selector, so it must return the same object each time:
+  // a fresh copy per call re-renders forever and takes the whole app down.
   getCellState: (cellId: string) => {
-    return get().cellExecutionStates.get(cellId) || { ...defaultState }
+    return get().cellExecutionStates.get(cellId) || defaultState
   },
 
   getExecutionTime: (cellId: string) => {

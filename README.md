@@ -56,16 +56,16 @@ PrismNote is a data-science notebook served by a single executable: a Rust (Axum
 
 | Area | Tested | How | Not tested |
 |---|---|---|---|
-| Notebook kernel, files, permissions | **Well** | 180 Rust tests with a real Python kernel | No known gap |
+| Notebook kernel, files, permissions | **Well** | 190 Rust tests with a real Python kernel | No known gap |
 | SQLite and DuckDB cells | **Well** | Real databases | No known gap |
 | PostgreSQL cells | **Partly** | One round trip on a real server. The test passes without running when there is no server | Permissions, large results |
 | MySQL cells, Docker sandbox | **Partly** | The tests pass without running when there is no server or no Docker | They have not run in CI |
-| Web interface | **Partly** | 120 unit tests, and browser tests | Several people working at once |
+| Web interface | **Partly** | 131 unit tests, and browser tests | Several people working at once |
 | Python helpers (`security`, `rate_limit`, `sql_validator`) | **Partly** | Unit tests | Not connected to the server. `security` and `middleware` need FastAPI, which `pip install prismnote` does not add |
 | Cloud warehouses, Kubernetes, storage | **No** | Only the shape of requests | Real accounts |
 | Extras `sql`, `postgres`, `duckdb`, `cloud`, `spark` | **No** | No test | They cannot be installed at the moment |
 
-Last checked: 2026-12-23.
+Last checked: 2026-12-27.
 
 ## Semantic notebook diff/merge
 
@@ -88,7 +88,7 @@ pip install prismnote
 prismnote
 ```
 
-On first run, the thin Python launcher (`python/prismnote/_cli.py`) downloads the matching prebuilt server binary from [GitHub Releases](../PrismNote/releases) and execs it. As of this version the prebuilt binary is published for **macOS (Apple Silicon) only**; other platforms build from source:
+On first run, the thin Python launcher (`python/prismnote/_cli.py`) downloads the matching prebuilt server binary from [GitHub Releases](../PrismNote/releases) and execs it. Releases up to 1.12.7 do not include the binaries the launcher needs. From the next release on, [`release.yml`](.github/workflows/release.yml) builds them for macOS (Apple Silicon and Intel), Linux (x86_64 and ARM64) and Windows (x86_64). Until then, and on other platforms, build from source:
 
 ```bash
 git clone ../PrismNote
@@ -130,7 +130,7 @@ Create a notebook, add a SQL cell, and query, e.g., a local DuckDB file — or a
 ## Known issues and deferred work
 
 **Blocked / failed:**
-- Publish the Linux/Windows binaries already present in `release-assets/`.
+- Publish a release with binaries: push a `v*` tag, wait for `release.yml`, then upload to PyPI.
 - Idle kernel eviction.
 
 **Rejected / deferred:**

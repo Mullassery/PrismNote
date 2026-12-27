@@ -1,3 +1,4 @@
+import { notebookUrl } from '../lib/ipynb'
 import Editor, { DiffEditor } from '@monaco-editor/react'
 import type { Monaco } from '@monaco-editor/react'
 import type { editor as MonacoEditorNS } from 'monaco-editor'
@@ -251,7 +252,7 @@ function CellInner({ cell, cellIndex }: CellProps) {
   const onWidget = async (name: string, value: string | number | boolean) => {
     if (!currentNotebook) return
     try {
-      await fetch(`/api/notebooks/${currentNotebook.id}/execute`, {
+      await fetch(`${notebookUrl(currentNotebook.id)}/execute`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

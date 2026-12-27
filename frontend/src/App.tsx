@@ -41,11 +41,10 @@ import UnifiedSearch from './components/UnifiedSearch'
 import CommandPalette, { type Command } from './components/CommandPalette'
 import SettingsModal from './components/SettingsModal'
 import KeyboardShortcutsModal from './components/KeyboardShortcutsModal'
-import { useNotebookStore, getNotebookState, getReduxDispatch } from './hooks/useNotebookRedux'
-import { setNotebooks } from './store/notebookSlice'
-import { useWorkspace, openNotebookFile, saveJsonAs } from './hooks/useWorkspace'
+import { useNotebookStore, getNotebookState, saveCurrentNotebook } from './hooks/useNotebookRedux'
+import { useWorkspace, openNotebookFile } from './hooks/useWorkspace'
 import { useAuth } from './hooks/useAuth'
-import { cellSourceText, isIpynbRaw, type Cell, type Notebook as NotebookData } from './types/notebook'
+import { cellSourceText } from './types/notebook'
 import type { LucideIcon } from 'lucide-react'
 
 function App() {
@@ -83,7 +82,7 @@ function App() {
     dbType: DbType
   } | null>(null)
   const [relationshipMapOpen, setRelationshipMapOpen] = useState(false)
-  const { currentNotebookId, notebooks, currentNotebook, createNotebook, addCell, executeCell, updateCell } = useNotebookStore()
+  const { currentNotebookId, currentNotebook, createNotebook, addCell, executeCell, updateCell, library, refreshLibrary, setCurrentNotebook } = useNotebookStore()
   const openFolder = useWorkspace((s) => s.openFolder)
 
   useEffect(() => {
@@ -91,6 +90,11 @@ function App() {
     window.addEventListener('click', close)
     return () => window.removeEventListener('click', close)
   }, [])
+
+  // The start screen lists the saved notebooks; keep it current.
+  useEffect(() => {
+    if (!currentNotebookId) refreshLibrary()
+  }, [currentNotebookId, refreshLibrary])
 
   // Warn user before closing if a notebook is open
   useEffect(() => {
@@ -185,10 +189,10 @@ function App() {
         newNotebook()
       } else if (mod && e.key.toLowerCase() === 'o') {
         e.preventDefault()
-        openFile()
+        openNotebookFile()
       } else if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault()
-        saveCurrent()
+        saveCurrentNotebook()
       } else if (e.key === '?') {
         e.preventDefault()
         setShortcutsOpen(true)
@@ -267,49 +271,9 @@ function App() {
   // button appeared to do nothing.
   const newNotebook = () => {
     let name = 'Untitled'
-    for (let i = 1; notebooks.some((n) => n.name === name); i++) name = `Untitled ${i}`
+    const { notebooks, library } = getNotebookState()
+    for (let i = 1; [...notebooks, ...library].some((n) => n.name === name); i++) name = `Untitled ${i}`
     createNotebook(name)
-  }
-
-  const openFile = async () => {
-    const res = await openNotebookFile()
-    if (!res || !isIpynbRaw(res.data)) return
-    const cells: Cell[] = (res.data.cells ?? []).map((c, i) => ({
-      id: `${res.name}-${i}`,
-      cell_type: c.cell_type ?? 'code',
-      source: c.source ?? [],
-      outputs: c.outputs ?? [],
-      execution_count: null,
-      metadata: c.metadata ?? {},
-    }))
-    const nb: NotebookData = { id: `local-${res.name}`, name: res.name.replace(/\.ipynb$/, ''), cells, metadata: res.data.metadata ?? {} }
-    const dispatch = getReduxDispatch()
-    const state = getNotebookState()
-    dispatch(setNotebooks({
-      notebooks: [...state.notebooks.filter((n) => n.id !== nb.id), nb],
-      currentNotebookId: nb.id,
-      currentNotebook: nb,
-    }))
-  }
-
-  const saveCurrent = async () => {
-    // Read fresh state — this is also called from the ⌘S key handler whose
-    // closure would otherwise capture a stale `currentNotebook`.
-    const nb = getNotebookState().currentNotebook
-    if (!nb) return
-    const ipynb = {
-      cells: nb.cells.map((c) => ({
-        cell_type: c.cell_type,
-        source: Array.isArray(c.source) ? c.source : [c.source],
-        outputs: c.outputs ?? [],
-        metadata: c.metadata ?? {},
-        ...(c.cell_type === 'code' ? { execution_count: null } : {}),
-      })),
-      metadata: nb.metadata ?? {},
-      nbformat: 4,
-      nbformat_minor: 5,
-    }
-    await saveJsonAs(`${nb.name}.ipynb`, ipynb)
   }
 
   const runAll = async () => {
@@ -325,8 +289,8 @@ function App() {
     { id: 'data-catalog', category: 'Explore', title: 'Data Catalog', icon: <Library size={14} />, keywords: 'catalog governance pii metadata lineage tables columns', run: () => { setCatalogOpen(true) } },
     { id: 'new-nb', category: 'File', title: 'New Notebook', shortcut: '⌘N', icon: <Plus size={14} />, run: newNotebook },
     { id: 'open-folder', category: 'File', title: 'Open Folder…', icon: <FolderOpen size={14} />, run: openFolder },
-    { id: 'open-file', category: 'File', title: 'Open File…', shortcut: '⌘O', icon: <FileUp size={14} />, keywords: 'notebook ipynb', run: openFile },
-    { id: 'save', category: 'File', title: 'Save Notebook', shortcut: '⌘S', icon: <Save size={14} />, run: saveCurrent },
+    { id: 'open-file', category: 'File', title: 'Open File…', shortcut: '⌘O', icon: <FileUp size={14} />, keywords: 'notebook ipynb', run: openNotebookFile },
+    { id: 'save', category: 'File', title: 'Save Notebook', shortcut: '⌘S', icon: <Save size={14} />, run: saveCurrentNotebook },
     { id: 'add-cell', category: 'Edit', title: 'Add Code Cell', icon: <Plus size={14} />, run: () => addCell('code') },
     { id: 'run-all', category: 'Run', title: 'Run All Cells', shortcut: '⌘⇧⏎', icon: <Play size={14} />, run: runAll },
     { id: 'jobs', category: 'Run', title: 'Jobs…', icon: <Briefcase size={14} />, keywords: 'schedule cron airflow', run: () => { closeCenterOverlays(); setJobsOpen(true) } },
@@ -566,10 +530,25 @@ function App() {
                         <kbd className="px-2 py-1 rounded bg-white/10 border pn-bd font-mono text-[12px]">⌘N</kbd>
                         <span>Create new notebook</span>
                       </p>
-                      {notebooks.length > 0 && (
-                        <p className="text-sm text-blue-400 pt-2">Pick a notebook from the Files panel on the left →</p>
-                      )}
                     </div>
+
+                    {library.length > 0 && (
+                      <div className="mt-10">
+                        <h2 className="text-sm font-semibold pn-muted mb-2">Your notebooks</h2>
+                        <div className="max-h-64 overflow-y-auto rounded-lg border pn-bd">
+                          {library.map((n) => (
+                            <button
+                              key={n.id}
+                              onClick={() => setCurrentNotebook(n.id)}
+                              className="w-full flex items-center gap-2 px-3 py-2 text-left text-sm pn-text pn-hover"
+                            >
+                              <BookOpen size={14} className="pn-faint shrink-0" />
+                              <span className="truncate">{n.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 

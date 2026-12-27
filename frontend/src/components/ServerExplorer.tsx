@@ -4,12 +4,13 @@ import {
   Folder, FileCode, FileText, ChevronUp, RefreshCw, Loader2,
   FilePlus, FolderPlus, Upload, Eye, EyeOff, Pencil, Trash2, Scissors, Copy, ClipboardPaste,
 } from 'lucide-react'
-import { getNotebookState, getReduxDispatch } from '../hooks/useNotebookRedux'
-import { setNotebooks } from '../store/notebookSlice'
+import { getReduxDispatch } from '../hooks/useNotebookRedux'
+import { openNotebook } from '../store/notebookSlice'
+import { fromIpynb } from '../lib/ipynb'
 import { useExplorerRequest, isDataFile } from '../hooks/useExplorerRequest'
 import { useAIContext } from '../hooks/useAIContext'
 import { apiErrorMessage } from '../lib/errors'
-import { isIpynbRaw, type Cell, type Notebook } from '../types/notebook'
+import { isIpynbRaw } from '../types/notebook'
 
 interface Entry { name: string; path: string; is_dir: boolean }
 interface Listing { path: string; parent: string | null; entries: Entry[] }
@@ -72,22 +73,12 @@ export default function ServerExplorer({ initialPath }: { initialPath?: string }
 
   const reload = () => load(cwd)
 
-  const openNotebook = async (entry: Entry) => {
+  const openEntry = async (entry: Entry) => {
     try {
       const res = await axios.get<{ content: string }>('/api/fs/read', { params: { path: entry.path } })
       const data: unknown = JSON.parse(res.data.content)
       if (!isIpynbRaw(data)) throw new Error('Not a valid notebook')
-      const cells: Cell[] = (data.cells ?? []).map((c, i) => ({
-        id: `${entry.name}-${i}`, cell_type: c.cell_type ?? 'code', source: c.source ?? [],
-        outputs: c.outputs ?? [], execution_count: c.execution_count ?? null, metadata: c.metadata ?? {},
-      }))
-      const nb: Notebook = { id: `local-${entry.path}`, name: entry.name.replace(/\.ipynb$/, ''), cells, metadata: data.metadata ?? {} }
-      const dispatch = getReduxDispatch()
-      const state = getNotebookState()
-      dispatch(setNotebooks({
-        notebooks: [...state.notebooks.filter((n) => n.id !== nb.id), nb],
-        currentNotebookId: nb.id, currentNotebook: nb,
-      }))
+      getReduxDispatch()(openNotebook(fromIpynb(data, `local-${entry.path}`, entry.name)))
     } catch (e: unknown) { setError(apiErrorMessage(e, 'Could not open notebook')) }
   }
 
@@ -106,7 +97,7 @@ export default function ServerExplorer({ initialPath }: { initialPath?: string }
   }
   const open = (e: Entry) => {
     if (e.is_dir) load(e.path)
-    else if (e.name.endsWith('.ipynb')) openNotebook(e)
+    else if (e.name.endsWith('.ipynb')) openEntry(e)
     // Parquet/CSV/JSON/Arrow open straight in the Data Explorer (read via DuckDB).
     else if (isDataFile(e.name)) useExplorerRequest.getState().open({ source: { kind: 'file', path: e.path } }, e.name)
   }

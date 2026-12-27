@@ -124,6 +124,7 @@ export default function GitHubSync({ notebookId }: { notebookId: string }) {
           <GitHubSyncPanel
             config={config}
             status={syncStatus}
+            onConfigChange={setConfig}
             onPush={handlePush}
             onPull={handlePull}
             isLoading={isLoading}
@@ -200,6 +201,7 @@ function GitHubSetupForm({ onSetup, isLoading }: GitHubSetupFormProps) {
 interface GitHubSyncPanelProps {
   config: GitHubConfig
   status: SyncStatus | null
+  onConfigChange: (config: GitHubConfig) => void
   onPush: () => Promise<void>
   onPull: () => Promise<void>
   isLoading: boolean
@@ -208,6 +210,7 @@ interface GitHubSyncPanelProps {
 function GitHubSyncPanel({
   config,
   status,
+  onConfigChange,
   onPush,
   onPull,
   isLoading,
@@ -284,7 +287,7 @@ function GitHubSyncPanel({
             type="checkbox"
             checked={config.autoSync}
             onChange={() => {
-              setConfig({ ...config, autoSync: !config.autoSync })
+              onConfigChange({ ...config, autoSync: !config.autoSync })
             }}
             className="rounded"
           />

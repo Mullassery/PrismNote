@@ -1,6 +1,8 @@
 import { Download, Upload, Save, Moon, Sun, RotateCcw, Minus, Plus } from 'lucide-react'
-import { useNotebookStore, getNotebookState, getReduxDispatch } from '../hooks/useNotebookRedux'
-import { setNotebooks } from '../store/notebookSlice'
+import { useNotebookStore, getReduxDispatch } from '../hooks/useNotebookRedux'
+import { renameNotebook } from '../store/notebookSlice'
+import { openNotebookFile, saveJsonAs } from '../hooks/useWorkspace'
+import { toIpynb } from '../lib/ipynb'
 import { restartKernel } from '../api/kernel'
 import { useState, useEffect } from 'react'
 import { useFontSize } from '../hooks/useFontSize'
@@ -19,32 +21,18 @@ const [isDark, setIsDark] = useState(true)
   }, [fontSize])
 
   // Inline rename: instant-created notebooks start as "Untitled"; click the
-  // title to rename (updates the store; saved on next autosave).
+  // title to rename, which also saves.
   const commitName = (value: string) => {
     setEditingName(false)
     const name = value.trim()
     if (!name || !currentNotebook || name === currentNotebook.name) return
-    const dispatch = getReduxDispatch()
-    const state = getNotebookState()
-    const updatedNotebook = { ...currentNotebook, name }
-    dispatch(setNotebooks({
-      currentNotebook: updatedNotebook,
-      currentNotebookId: state.currentNotebookId!,
-      notebooks: state.notebooks.map((n) => (n.id === currentNotebook.id ? { ...n, name } : n)),
-    }))
-    // Save after rename
-    setTimeout(() => { saveNotebook() }, 0)
+    getReduxDispatch()(renameNotebook(name))
+    saveNotebook()
   }
 
   const handleExport = () => {
     if (!currentNotebook) return
-    const data = JSON.stringify(currentNotebook, null, 2)
-    const blob = new Blob([data], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${currentNotebook.name}.ipynb`
-    a.click()
+    saveJsonAs(`${currentNotebook.name}.ipynb`, toIpynb(currentNotebook))
   }
 
   return (
@@ -90,6 +78,7 @@ const [isDark, setIsDark] = useState(true)
         </button>
 
         <button
+          onClick={openNotebookFile}
           className="p-2 hover:bg-slate-700 rounded transition text-gray-400 hover:text-white"
           title="Import notebook"
         >

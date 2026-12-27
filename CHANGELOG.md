@@ -14,6 +14,23 @@ accuracy in this pass).
 ## [Unreleased]
 
 ### Fixed
+- **Installing from PyPI.** The launcher asked for release 1.12.4 whatever its
+  own version was. It now asks for its own version, keeps one download per
+  version, never keeps a partial download, and says what to do when there is no
+  binary. `release.yml` builds the binaries when a `v*` tag is pushed.
+- **Starting without `JWT_SECRET`.** The server generates and stores a random
+  secret instead of refusing to start.
+- **Clicking a cell no longer crashes the app**, and `npm run build` works again.
+- **Closing a notebook no longer deletes its file.** It asks first if there are
+  unsaved changes. Switching notebooks keeps unsaved changes.
+- **Saving.** A notebook is saved to the file it was opened from, and a failed
+  save is reported. Names, cell ids, cell languages, SQL connections and error
+  details survive a reload. Files written are valid nbformat 4.5.
+- **Opening.** Notebooks that store cell text as a single string no longer open
+  empty. The start screen lists saved notebooks.
+- **Copying, moving and renaming files never overwrite another file.** Copying
+  a file into its own folder used to empty it.
+- Unknown `/api` addresses return a 404 error instead of the web page.
 - **CI reliability (C28).** Frontend lint now has zero errors: the
   `@typescript-eslint/no-explicit-any`, `no-unused-vars`, `prefer-const` and
   `no-useless-escape` violations are fixed rather than downgraded to warnings.

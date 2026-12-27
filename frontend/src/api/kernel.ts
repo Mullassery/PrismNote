@@ -1,3 +1,4 @@
+import { notebookUrl } from '../lib/ipynb'
 import axios from 'axios'
 
 // Every notebook has its own kernel now (notebooks used to share one global
@@ -6,12 +7,12 @@ import axios from 'axios'
 
 /** Interrupt the currently running cell (SIGINT -> KeyboardInterrupt). */
 export async function interruptKernel(notebookId: string): Promise<void> {
-  await axios.post(`/api/notebooks/${notebookId}/kernel/interrupt`)
+  await axios.post(`${notebookUrl(notebookId)}/kernel/interrupt`)
 }
 
 /** Restart the kernel, clearing all variables/imports. */
 export async function restartKernel(notebookId: string): Promise<void> {
-  await axios.post(`/api/notebooks/${notebookId}/kernel/restart`)
+  await axios.post(`${notebookUrl(notebookId)}/kernel/restart`)
 }
 
 export interface KernelVariable {
@@ -25,7 +26,7 @@ export interface KernelVariable {
 /** Snapshot of user-defined variables in the live kernel namespace. */
 export async function listVariables(notebookId: string): Promise<KernelVariable[]> {
   const r = await axios.get<{ variables: KernelVariable[] }>(
-    `/api/notebooks/${notebookId}/kernel/variables`,
+    `${notebookUrl(notebookId)}/kernel/variables`,
   )
   return r.data.variables ?? []
 }

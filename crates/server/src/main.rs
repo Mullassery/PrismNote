@@ -156,9 +156,7 @@ fn parse_cli<I: IntoIterator<Item = String>>(
     env_port: Option<&str>,
 ) -> Result<CliAction, String> {
     let mut port = match env_port {
-        Some(v) if !v.is_empty() => {
-            parse_port(v).map_err(|e| format!("PRISMNOTE_PORT: {e}"))?
-        }
+        Some(v) if !v.is_empty() => parse_port(v).map_err(|e| format!("PRISMNOTE_PORT: {e}"))?,
         _ => DEFAULT_PORT,
     };
     let mut args = args.into_iter();
@@ -202,9 +200,7 @@ async fn main() -> anyhow::Result<()> {
 
     tracing_subscriber::fmt::init();
 
-    // Fail fast if JWT_SECRET isn't configured, rather than starting a server
-    // that would sign/validate auth tokens with a predictable default secret.
-    // See crate::middleware::auth::get_jwt_secret.
+    // Settle the token-signing secret now rather than on the first login.
     let _ = middleware::auth::get_jwt_secret();
 
     let notebooks_dir = std::env::var("PRISMNOTE_DIR").unwrap_or_else(|_| {
@@ -647,6 +643,13 @@ async fn main() -> anyhow::Result<()> {
             get(api::embed_rill_dashboard),
         )
         .route("/rill/tiles", post(api::add_rill_tile))
+        // An unknown API path must be an error, not the web page with a 200.
+        .fallback(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": "no such API endpoint" })),
+            )
+        })
         .with_state(state.clone());
 
     let ws_routes = Router::new()
@@ -687,15 +690,30 @@ mod cli_tests {
 
     #[test]
     fn port_flag_forms() {
-        assert_eq!(parse(&["--port", "9001"], None), Ok(CliAction::Serve { port: 9001 }));
-        assert_eq!(parse(&["-p", "9002"], None), Ok(CliAction::Serve { port: 9002 }));
-        assert_eq!(parse(&["--port=9003"], None), Ok(CliAction::Serve { port: 9003 }));
+        assert_eq!(
+            parse(&["--port", "9001"], None),
+            Ok(CliAction::Serve { port: 9001 })
+        );
+        assert_eq!(
+            parse(&["-p", "9002"], None),
+            Ok(CliAction::Serve { port: 9002 })
+        );
+        assert_eq!(
+            parse(&["--port=9003"], None),
+            Ok(CliAction::Serve { port: 9003 })
+        );
     }
 
     #[test]
     fn flag_overrides_env_and_env_overrides_default() {
-        assert_eq!(parse(&[], Some("7000")), Ok(CliAction::Serve { port: 7000 }));
-        assert_eq!(parse(&["--port", "7001"], Some("7000")), Ok(CliAction::Serve { port: 7001 }));
+        assert_eq!(
+            parse(&[], Some("7000")),
+            Ok(CliAction::Serve { port: 7000 })
+        );
+        assert_eq!(
+            parse(&["--port", "7001"], Some("7000")),
+            Ok(CliAction::Serve { port: 7001 })
+        );
         assert_eq!(parse(&[], Some("")), Ok(CliAction::Serve { port: 8000 }));
     }
 

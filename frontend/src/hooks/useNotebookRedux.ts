@@ -3,7 +3,10 @@ import { useDispatch, useSelector } from 'react-redux'
 import type { AppDispatch } from '../store/store'
 import type { Cell, CellLanguage } from '../types/notebook'
 import { store } from '../store/store'
+import { apiErrorMessage } from '../lib/errors'
 import {
+  hasUnsavedChanges,
+  selectLibrary,
   selectNotebooks,
   selectCurrentNotebookId,
   selectCurrentNotebook,
@@ -24,6 +27,9 @@ import {
   copyCell,
   cutCell,
   pasteCell,
+  closeNotebook,
+  fetchLibrary,
+  openNotebook,
   createNotebook as createNotebookAction,
   deleteNotebook as deleteNotebookAction,
   setCurrentNotebook as setCurrentNotebookAction,
@@ -37,11 +43,34 @@ import {
 export const getNotebookState = () => store.getState().notebook
 export const getReduxDispatch = () => store.dispatch
 
+/** Save the current notebook to where it was opened from. Reads the live
+ * store, so it is safe to call from handlers holding an old render. Resolves
+ * to whether it was saved; a failure is shown to the user. */
+export async function saveCurrentNotebook(): Promise<boolean> {
+  const notebook = getNotebookState().currentNotebook
+  if (!notebook) return false
+  try {
+    await store.dispatch(saveNotebookAction(notebook)).unwrap()
+    return true
+  } catch (e) {
+    alert(`"${notebook.name}" was NOT saved.\n\n${apiErrorMessage(e, 'Could not reach the server')}`)
+    return false
+  }
+}
+
+/** Close a notebook without touching its file, asking first if that would
+ * lose changes. */
+export function closeOpenNotebook(id: string) {
+  if (hasUnsavedChanges(store.getState(), id) && !confirm('Close without saving? Your changes will be lost.')) return
+  store.dispatch(closeNotebook(id))
+}
+
 export function useNotebookStore() {
   const dispatch = useDispatch<AppDispatch>()
 
   // Selectors
   const notebooks = useSelector(selectNotebooks)
+  const library = useSelector(selectLibrary)
   const currentNotebookId = useSelector(selectCurrentNotebookId)
   const currentNotebook = useSelector(selectCurrentNotebook)
   const selectedCellIndex = useSelector(selectSelectedCellIndex)
@@ -54,7 +83,11 @@ export function useNotebookStore() {
   // Actions
   const createNotebook = useCallback(
     async (name: string) => {
-      dispatch(createNotebookAction(name))
+      try {
+        await dispatch(createNotebookAction(name)).unwrap()
+      } catch (e) {
+        alert(`Could not create a notebook: ${apiErrorMessage(e, 'unknown error')}`)
+      }
     },
     [dispatch]
   )
@@ -68,7 +101,17 @@ export function useNotebookStore() {
 
   const setCurrentNotebook = useCallback(
     async (id: string) => {
-      dispatch(setCurrentNotebookAction(id))
+      // Already open: switch to it, keeping any unsaved changes.
+      const open = getNotebookState().notebooks.find((n) => n.id === id)
+      if (open) {
+        dispatch(openNotebook(open))
+        return
+      }
+      try {
+        await dispatch(setCurrentNotebookAction(id)).unwrap()
+      } catch (e) {
+        alert(`Could not open this notebook: ${apiErrorMessage(e, 'unknown error')}`)
+      }
     },
     [dispatch]
   )
@@ -92,10 +135,9 @@ export function useNotebookStore() {
     [dispatch, currentNotebook]
   )
 
-  const saveNotebook = useCallback(async () => {
-    if (!currentNotebook) return
-    dispatch(saveNotebookAction(currentNotebook))
-  }, [dispatch, currentNotebook])
+  const refreshLibrary = useCallback(() => {
+    dispatch(fetchLibrary())
+  }, [dispatch])
 
   const suggestLibraries = useCallback(async () => {
     if (!currentNotebookId) return
@@ -113,6 +155,7 @@ export function useNotebookStore() {
   return {
     // State
     notebooks,
+    library,
     currentNotebookId,
     currentNotebook,
     selectedCellIndex,
@@ -135,7 +178,9 @@ export function useNotebookStore() {
     cutCell: (index: number) => dispatch(cutCell(index)),
     pasteCell: (afterIndex: number) => dispatch(pasteCell(afterIndex)),
     executeCell,
-    saveNotebook,
+    saveNotebook: saveCurrentNotebook,
+    closeNotebook: closeOpenNotebook,
+    refreshLibrary,
     suggestLibraries,
     ignoreLibrary,
     // Store methods for compatibility

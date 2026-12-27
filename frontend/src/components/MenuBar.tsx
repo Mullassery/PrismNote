@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { Sun, Moon } from 'lucide-react'
-import { useNotebookStore, getNotebookState, getReduxDispatch } from '../hooks/useNotebookRedux'
-import { setNotebooks } from '../store/notebookSlice'
+import { useNotebookStore, getNotebookState } from '../hooks/useNotebookRedux'
+import { toIpynb } from '../lib/ipynb'
 import { useWorkspace, openNotebookFile, saveJsonAs, saveTextAs } from '../hooks/useWorkspace'
 import { restartKernel, interruptKernel } from '../api/kernel'
 import FindReplace from './FindReplace'
 import KeyboardShortcutsModal from './KeyboardShortcutsModal'
-import { cellSourceText, isIpynbRaw, type Cell, type Notebook } from '../types/notebook'
+import { cellSourceText, type Cell } from '../types/notebook'
 
 interface MenuBarProps {
   theme: 'light' | 'dark'
@@ -32,7 +32,7 @@ interface MenuItem {
 
 export default function MenuBar({ theme, onToggleTheme, panels, onTogglePanel, onOpenSearch, onOpenJobs, onOpenGit, onOpenCommandPalette, onOpenDataExplorer, onOpenData }: MenuBarProps) {
   
-  const { addCell, clipboardCell, copyCell, createNotebook, currentNotebook, cutCell, deleteCell, deleteNotebook, executeCell, moveCell, pasteCell, saveNotebook, selectedCellIndex, updateCell } = useNotebookStore()
+  const { addCell, clipboardCell, closeNotebook, copyCell, createNotebook, currentNotebook, cutCell, deleteCell, executeCell, moveCell, pasteCell, saveNotebook, selectedCellIndex, updateCell } = useNotebookStore()
 const [open, setOpen] = useState<string | null>(null)
   const [findOpen, setFindOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
@@ -57,51 +57,16 @@ const [open, setOpen] = useState<string | null>(null)
   const openFolder = useWorkspace((s) => s.openFolder)
 
   const newNotebook = () => {
-    const existing = getNotebookState().notebooks
+    const { notebooks, library } = getNotebookState()
+    const existing = [...notebooks, ...library]
     let name = 'Untitled'
     for (let i = 1; existing.some((n) => n.name === name); i++) name = `Untitled ${i}`
     createNotebook(name)
   }
 
-  // Open a .ipynb from disk and load it directly into the store (no backend).
-  const openFile = async () => {
-    const res = await openNotebookFile()
-    if (!res || !isIpynbRaw(res.data)) return
-    const cells: Cell[] = (res.data.cells ?? []).map((c, i) => ({
-      id: `${res.name}-${i}`,
-      cell_type: c.cell_type ?? 'code',
-      source: c.source ?? [],
-      outputs: c.outputs ?? [],
-      execution_count: null,
-      metadata: c.metadata ?? {},
-    }))
-    const nb: Notebook = { id: `local-${res.name}`, name: res.name.replace(/\.ipynb$/, ''), cells, metadata: res.data.metadata ?? {} }
-    const dispatch = getReduxDispatch()
-    const state = getNotebookState()
-    dispatch(setNotebooks({
-      notebooks: [...state.notebooks.filter((n) => n.id !== nb.id), nb],
-      currentNotebookId: nb.id,
-      currentNotebook: nb,
-    }))
-  }
-
-  // Save the current notebook to disk as .ipynb via the Save dialog.
-  const save = async () => {
-    if (saveNotebook) saveNotebook()
-    if (!currentNotebook) return
-    const ipynb = {
-      cells: currentNotebook.cells.map((c) => ({
-        cell_type: c.cell_type,
-        source: Array.isArray(c.source) ? c.source : [c.source],
-        outputs: c.outputs ?? [],
-        metadata: c.metadata ?? {},
-        ...(c.cell_type === 'code' ? { execution_count: null } : {}),
-      })),
-      metadata: currentNotebook.metadata ?? {},
-      nbformat: 4,
-      nbformat_minor: 5,
-    }
-    await saveJsonAs(`${currentNotebook.name}.ipynb`, ipynb)
+  // Save a copy as .ipynb via the Save dialog.
+  const exportIpynb = async () => {
+    if (currentNotebook) await saveJsonAs(`${currentNotebook.name}.ipynb`, toIpynb(currentNotebook))
   }
 
   const srcOf = (c: Cell) => cellSourceText(c.source)
@@ -139,12 +104,12 @@ const [open, setOpen] = useState<string | null>(null)
     File: [
       { label: 'New Notebook', shortcut: '⌘N', action: newNotebook },
       { label: 'Open Data Explorer…', shortcut: '⌘E', action: () => onOpenDataExplorer?.(), separatorAfter: true },
-      { label: 'Open File…', shortcut: '⌘O', action: openFile },
+      { label: 'Open File…', shortcut: '⌘O', action: openNotebookFile },
       { label: 'Open Folder…', action: openFolder, separatorAfter: true },
-      { label: 'Save', shortcut: '⌘S', action: () => saveNotebook?.(), disabled: !currentNotebook, separatorAfter: true },
-      { label: 'Export as .ipynb…', action: save, disabled: !currentNotebook },
+      { label: 'Save', shortcut: '⌘S', action: () => saveNotebook(), disabled: !currentNotebook, separatorAfter: true },
+      { label: 'Export as .ipynb…', action: exportIpynb, disabled: !currentNotebook },
       { label: 'Export as .py…', action: exportPy, disabled: !currentNotebook, separatorAfter: true },
-      { label: 'Close Notebook', action: () => currentNotebook && deleteNotebook(currentNotebook.id), disabled: !currentNotebook },
+      { label: 'Close Notebook', action: () => currentNotebook && closeNotebook(currentNotebook.id), disabled: !currentNotebook },
     ],
     Edit: [
       { label: 'Cut Cell', action: () => hasSel && cutCell(sel!), disabled: !hasSel },

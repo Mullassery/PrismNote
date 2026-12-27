@@ -1,4 +1,8 @@
 import { create } from 'zustand'
+import { getReduxDispatch } from './useNotebookRedux'
+import { openNotebook } from '../store/notebookSlice'
+import { fromIpynb, idForFile } from '../lib/ipynb'
+import { isIpynbRaw } from '../types/notebook'
 
 // Minimal workspace store backed by the File System Access API. Holds the
 // root directory handle the user opened so the Explorer can browse the real
@@ -44,22 +48,32 @@ export const useWorkspace = create<WorkspaceStore>((set) => ({
   },
 }))
 
-/** Open a .ipynb from disk and return its parsed JSON + file name. */
-export async function openNotebookFile(): Promise<{ name: string; data: unknown } | null> {
+/** Open a picked .ipynb file. Saving it later writes back to the same file. */
+export async function openNotebookHandle(handle: FileSystemFileHandle) {
+  try {
+    const data: unknown = JSON.parse(await (await handle.getFile()).text())
+    if (!isIpynbRaw(data)) throw new Error('not a notebook')
+    getReduxDispatch()(openNotebook(fromIpynb(data, await idForFile(handle), handle.name)))
+  } catch (e) {
+    alert(`Could not open ${handle.name}: ${e instanceof Error ? e.message : e}`)
+  }
+}
+
+/** Ask for a .ipynb file and open it. */
+export async function openNotebookFile() {
   if (typeof window.showOpenFilePicker !== 'function') {
     alert('Your browser does not support file open. Use Chrome/Edge.')
-    return null
+    return
   }
+  let handle: FileSystemFileHandle
   try {
-    const [handle] = await window.showOpenFilePicker({
+    ;[handle] = await window.showOpenFilePicker({
       types: [{ description: 'Notebook', accept: { 'application/json': ['.ipynb', '.json'] } }],
     })
-    const file = await handle.getFile()
-    const text = await file.text()
-    return { name: file.name, data: JSON.parse(text) }
   } catch {
-    return null
+    return // cancelled
   }
+  await openNotebookHandle(handle)
 }
 
 /** Save arbitrary text to disk via the Save dialog (falls back to download). */

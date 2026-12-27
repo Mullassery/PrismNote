@@ -1,0 +1,85 @@
+name: Release binaries
+
+# Builds the server for every platform the launcher supports
+# (python/prismnote/_cli.py, BINARIES) and attaches it to the release.
+# Publish to PyPI only after this has finished: the package downloads these.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: macos-14
+            asset: prismnote-macos-arm64
+          - os: macos-15-intel
+            asset: prismnote-macos-intel
+          # The oldest supported Ubuntu, so the binary runs on older systems.
+          - os: ubuntu-22.04
+            asset: prismnote-linux-x86_64
+          - os: ubuntu-22.04-arm
+            asset: prismnote-linux-aarch64
+          - os: windows-2022
+            asset: prismnote-windows-x86_64.exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches the version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml pyproject.toml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build the frontend (embedded into the binary)
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build the server
+        run: cargo build --release --locked --bin prismnote
+
+      - name: Collect the binary
+        run: |
+          mkdir out
+          cp target/release/prismnote${{ runner.os == 'Windows' && '.exe' || '' }} "out/${{ matrix.asset }}"
+          "out/${{ matrix.asset }}" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: out/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd out
+          sha256sum prismnote-* > SHA256SUMS.txt
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          gh release upload "$GITHUB_REF_NAME" --clobber ./*

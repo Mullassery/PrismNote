@@ -1,8 +1,9 @@
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit'
 import type { PayloadAction } from '@reduxjs/toolkit'
 import axios from 'axios'
-import type { Cell, Notebook, CellLanguage } from '../types/notebook'
+import type { Cell, CellOutput, Notebook, CellLanguage } from '../types/notebook'
 import type { RootState } from './store'
+import { fileHandleFor, notebookUrl, toIpynb } from '../lib/ipynb'
 
 const API_BASE = '/api'
 
@@ -26,9 +27,15 @@ interface SuggestLibrariesResponse {
 }
 
 interface NotebookState {
+  /** Notebooks open in this window. The current one's copy here is only
+   *  brought up to date when switching away from it. */
   notebooks: Notebook[]
   currentNotebookId: string | null
   currentNotebook: Notebook | null
+  /** Each open notebook as last loaded or saved, to tell unsaved changes. */
+  saved: Record<string, Notebook>
+  /** Notebooks stored in the server's notebooks folder. */
+  library: { id: string; name: string }[]
   selectedCellIndex: number | null
   clipboardCell: Cell | null
   librarySuggestions: LibrarySuggestion[]
@@ -41,6 +48,8 @@ const initialState: NotebookState = {
   notebooks: [],
   currentNotebookId: null,
   currentNotebook: null,
+  saved: {},
+  library: [],
   selectedCellIndex: null,
   clipboardCell: null,
   librarySuggestions: [],
@@ -61,7 +70,7 @@ export const createNotebook = createAsyncThunk(
 export const deleteNotebook = createAsyncThunk(
   'notebook/deleteNotebook',
   async (id: string) => {
-    await axios.delete(`${API_BASE}/notebooks/${id}`)
+    await axios.delete(notebookUrl(id))
     return id
   }
 )
@@ -69,10 +78,15 @@ export const deleteNotebook = createAsyncThunk(
 export const setCurrentNotebook = createAsyncThunk(
   'notebook/setCurrentNotebook',
   async (id: string) => {
-    const res = await axios.get(`${API_BASE}/notebooks/${id}`)
+    const res = await axios.get<Notebook>(notebookUrl(id))
     return res.data
   }
 )
+
+export const fetchLibrary = createAsyncThunk('notebook/fetchLibrary', async () => {
+  const res = await axios.get<{ notebooks: Notebook[] }>(`${API_BASE}/notebooks`)
+  return res.data.notebooks.map(({ id, name }) => ({ id, name }))
+})
 
 export const executeCell = createAsyncThunk(
   'notebook/executeCell',
@@ -89,20 +103,35 @@ export const executeCell = createAsyncThunk(
     language?: CellLanguage
     sqlConnection?: string
   }) => {
-    const res = await axios.post(`${API_BASE}/notebooks/${notebookId}/execute`, {
-      cell_id: cellId,
-      code,
-      language: language || 'python', // Default to Python for backward compat
-      sql_connection: sqlConnection, // For SQL cells
-    })
-    return { cellId, ...res.data }
+    const res = await axios.post(
+      `${notebookUrl(notebookId)}/execute`,
+      {
+        cell_id: cellId,
+        code,
+        language: language || 'python', // Default to Python for backward compat
+        sql_connection: sqlConnection, // For SQL cells
+      },
+      // A failed run (timeout, dead kernel) is a 4xx whose body says why.
+      { validateStatus: () => true }
+    )
+    if (!Array.isArray(res.data?.outputs)) {
+      throw new Error(res.data?.error ?? `The server could not run this cell (HTTP ${res.status})`)
+    }
+    return { cellId, ...(res.data as { execution_count: number; outputs: CellOutput[] }) }
   }
 )
 
 export const saveNotebook = createAsyncThunk(
   'notebook/saveNotebook',
   async (notebook: Notebook) => {
-    await axios.put(`${API_BASE}/notebooks/${notebook.id}`, { notebook })
+    const file = fileHandleFor(notebook.id)
+    if (file) {
+      const writable = await file.createWritable()
+      await writable.write(JSON.stringify(toIpynb(notebook), null, 2))
+      await writable.close()
+    } else {
+      await axios.put(notebookUrl(notebook.id), { notebook })
+    }
     return notebook
   }
 )
@@ -119,7 +148,7 @@ export const suggestLibraries = createAsyncThunk<SuggestLibrariesResponse | null
       .map((c: Cell) => (Array.isArray(c.source) ? c.source.join('') : c.source))
       .join('\n\n')
 
-    const res = await axios.post<SuggestLibrariesResponse>(`${API_BASE}/notebooks/${notebookId}/suggest-libraries`, {
+    const res = await axios.post<SuggestLibrariesResponse>(`${notebookUrl(notebookId)}/suggest-libraries`, {
       notebook_code: notebookCode,
       installed_packages: [],
       ignored_libraries: [],
@@ -131,13 +160,58 @@ export const suggestLibraries = createAsyncThunk<SuggestLibrariesResponse | null
 export const ignoreLibrary = createAsyncThunk(
   'notebook/ignoreLibrary',
   async ({ notebookId, libraryName }: { notebookId: string; libraryName: string }) => {
-    await axios.post(`${API_BASE}/notebooks/${notebookId}/libraries/ignore`, {
+    await axios.post(`${notebookUrl(notebookId)}/libraries/ignore`, {
       library_name: libraryName,
       reason: 'User ignored',
     })
     return libraryName
   }
 )
+
+/** Make `notebook` the current one, first putting the edits made to the
+ * previous one back into the list so that switching never loses them. */
+function show(state: NotebookState, notebook: Notebook | null) {
+  const previous = state.currentNotebook
+  if (previous) {
+    const i = state.notebooks.findIndex((n) => n.id === previous.id)
+    if (i >= 0) state.notebooks[i] = previous
+  }
+  if (state.currentNotebookId !== (notebook?.id ?? null)) state.selectedCellIndex = null
+  state.currentNotebookId = notebook?.id ?? null
+  state.currentNotebook = notebook
+}
+
+/** Open a notebook just loaded from storage, or switch to it if it is open. */
+function open(state: NotebookState, notebook: Notebook) {
+  if (state.currentNotebookId === notebook.id) return
+  const existing = state.notebooks.find((n) => n.id === notebook.id)
+  if (!existing) {
+    state.notebooks.push(notebook)
+    state.saved[notebook.id] = notebook
+  }
+  show(state, existing ?? notebook)
+}
+
+function remove(state: NotebookState, id: string) {
+  if (state.currentNotebookId === id) show(state, null)
+  state.notebooks = state.notebooks.filter((n) => n.id !== id)
+  delete state.saved[id]
+}
+
+/** Put a run's result into its cell, even if another notebook is now shown. */
+function setCellResult(
+  state: NotebookState,
+  notebookId: string,
+  cellId: string,
+  result: Partial<Pick<Cell, 'outputs' | 'execution_count'>>
+) {
+  const notebook =
+    state.currentNotebookId === notebookId
+      ? state.currentNotebook
+      : state.notebooks.find((n) => n.id === notebookId)
+  const cell = notebook?.cells.find((c) => c.id === cellId)
+  if (cell) Object.assign(cell, result)
+}
 
 const notebookSlice = createSlice({
   name: 'notebook',
@@ -234,38 +308,38 @@ const notebookSlice = createSlice({
       state.librarySuggestions = state.librarySuggestions.filter((s) => s.name !== action.payload)
     },
 
-    setNotebooks: (state, action: PayloadAction<{ notebooks: Notebook[]; currentNotebookId: string; currentNotebook: Notebook }>) => {
-      state.notebooks = action.payload.notebooks
-      state.currentNotebookId = action.payload.currentNotebookId
-      state.currentNotebook = action.payload.currentNotebook
+    openNotebook: (state, action: PayloadAction<Notebook>) => open(state, action.payload),
+
+    /** Take a notebook off the screen. Its file is not touched. */
+    closeNotebook: (state, action: PayloadAction<string>) => remove(state, action.payload),
+
+    renameNotebook: (state, action: PayloadAction<string>) => {
+      if (state.currentNotebook) state.currentNotebook.name = action.payload
     },
   },
 
   extraReducers: (builder) => {
     builder
-      .addCase(createNotebook.fulfilled, (state, action) => {
-        state.notebooks.push(action.payload)
-        state.currentNotebookId = action.payload.id
-        state.currentNotebook = action.payload
-      })
+      .addCase(createNotebook.fulfilled, (state, action) => open(state, action.payload))
       .addCase(deleteNotebook.fulfilled, (state, action) => {
-        state.notebooks = state.notebooks.filter((n) => n.id !== action.payload)
-        if (state.currentNotebookId === action.payload) {
-          state.currentNotebookId = state.notebooks[0]?.id || null
-          state.currentNotebook = state.notebooks[0] || null
-        }
+        remove(state, action.payload)
+        state.library = state.library.filter((n) => n.id !== action.payload)
       })
-      .addCase(setCurrentNotebook.fulfilled, (state, action) => {
-        state.currentNotebookId = action.payload.id
-        state.currentNotebook = action.payload
+      .addCase(setCurrentNotebook.fulfilled, (state, action) => open(state, action.payload))
+      .addCase(fetchLibrary.fulfilled, (state, action) => {
+        state.library = action.payload
+      })
+      .addCase(saveNotebook.fulfilled, (state, action) => {
+        if (state.saved[action.payload.id]) state.saved[action.payload.id] = action.payload
       })
       .addCase(executeCell.fulfilled, (state, action) => {
-        if (!state.currentNotebook) return
-        const cell = state.currentNotebook.cells.find((c) => c.id === action.payload.cellId)
-        if (cell) {
-          cell.execution_count = action.payload.execution_count
-          cell.outputs = action.payload.outputs
-        }
+        const { cellId, outputs, execution_count } = action.payload
+        setCellResult(state, action.meta.arg.notebookId, cellId, { outputs, execution_count })
+      })
+      .addCase(executeCell.rejected, (state, action) => {
+        const { notebookId, cellId } = action.meta.arg
+        const text = [action.error.message ?? 'The cell could not be run']
+        setCellResult(state, notebookId, cellId, { outputs: [{ output_type: 'error', text }] })
       })
       .addCase(suggestLibraries.pending, (state) => {
         state.suggestionsLoading = true
@@ -300,7 +374,9 @@ export const {
   setSuggestionsLoading,
   setSuggestions,
   removeSuggestion,
-  setNotebooks,
+  openNotebook,
+  closeNotebook,
+  renameNotebook,
 } = notebookSlice.actions
 
 export default notebookSlice.reducer
