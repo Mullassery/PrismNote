@@ -18,37 +18,67 @@ A fast, local-first, Jupyter-compatible data-science notebook with built-in AI.
 
 ## What it is
 
-PrismNote is a data-science notebook served by a single executable: a Rust (Axum) backend, a React + TypeScript (Vite) frontend embedded in the release binary, and a thin Python launcher on PyPI that downloads the matching prebuilt server binary on first run. It executes code in 15+ languages, runs SQL against local engines and 9+ databases, sandboxes untrusted/AI-generated code in disposable Docker containers, and provides integrated code assistance via Claude, OpenAI, or a local Ollama model. The core notebook semantics (cross-cell state, real error handling, per-notebook kernel isolation, `.ipynb` import/export) are verified to match real Jupyter behavior.
+PrismNote is a data-science notebook that runs on your own machine. It opens and saves standard Jupyter `.ipynb` files, runs Python in a real Jupyter kernel, and queries databases from SQL cells. AI help is optional.
 
-## Features / Highlights
+It is one program: a Rust server with the React interface built in. The Python package is a small launcher that downloads the right server for your computer the first time you run it.
 
-- **Jupyter-compatible kernel semantics** — cross-cell state, real tracebacks, and per-notebook kernel isolation (a regression that used to share one global Python namespace across notebooks is fixed and re-verified live).
-- **SQL cells against real backends** — SQLite and DuckDB (embedded, no server), PostgreSQL and MySQL via real servers; all covered by integration tests with genuine `CREATE TABLE`/`INSERT`/`SELECT` round trips.
-- **Cloud warehouse connectors** — real connection + query execution for Snowflake, BigQuery, Redshift, Azure Synapse, Databricks, Athena (real SigV4), Presto, and Trino.
-- **Sandboxed code execution** — each run spawns a brand-new disposable Docker container: no network by default, memory/CPU/process limits, a wall-clock timeout, and real stdout/stderr/exit-code capture.
-- **Integrated AI, privacy-friendly** — code explain/fix/complete, NL-to-SQL, and RunPod fine-tuning, all disabled until you configure a provider (including local Ollama).
-- **Key integrations** — dbt (real CLI + manifest/run-result parsing), GitHub (Contents API backup/sync), Airflow REST, Kubernetes (`kubectl`), RunPod GraphQL, and real cloud-storage clients for S3/GCS/Azure Blob/Google Drive.
-- **SSRF-safe link previews** — unfurl user-dropped URLs into link cards via MudFish (`prismnote[preview]`); private/loopback/link-local targets (including the cloud metadata endpoint) and non-`http(s)` schemes are rejected before any request is made.
-- **Single-binary distribution** — the release build embeds the frontend; `pip install prismnote` gives you one command to run.
+## Installation
 
-## Who it's for / Use cases
+```bash
+pip install prismnote
+prismnote             # then open http://localhost:8000
+prismnote --port 9000 # or set PRISMNOTE_PORT=9000
+```
 
-- Data scientists and analysts who want the Jupyter experience **plus** real SQL and warehouse access from the same notebook — no separate BI tool.
-- People running **untrusted or AI-generated code** who want real container sandboxing (no network, enforced limits, timeout) rather than in-process execution.
-- Local-first users who don't want a heavyweight hosted notebook platform; everything runs on your machine by default.
+You need Python 3.8 or later. The first run downloads the server (65 to 90 MB) from [GitHub Releases](https://github.com/Mullassery/PrismNote/releases) for:
 
-## What it is not
+| System | Processor |
+|---|---|
+| macOS | Apple Silicon, Intel |
+| Linux (glibc 2.34 or later, such as Ubuntu 22.04) | x86_64, ARM64 |
+| Windows | x86_64 |
 
-- **No prebuilt binary for Windows/Linux yet.** The published release binary is macOS Apple Silicon only; other platforms must build from source.
-- **MongoDB is not implemented** (an explicit error, not fake success).
-- **Data-quality scoring is not wired to real execution** — the two scoring code paths are the one integration still without a working implementation.
-- **Idle kernels are never evicted** (resource management improvement, not a correctness gap).
-- **Not without known gaps.** Backend tests pass (120, plus 120 frontend vitest); frontend lint has zero errors (61 advisory React Compiler warnings) and Playwright E2E passes on Chromium, Firefox and WebKit (207 tests). Remaining gaps are tracked in `docs/internal/ROADMAP_HONEST.md`.
-- The PyPI metadata says `Development Status :: 5 - Production/Stable`; the repo's own docs are more honest — this is actively developed single-maintainer software, and `docs/internal/ROADMAP_HONEST.md` is the source of truth for what's broken or unverified.
+**Upgrade if you have 1.12.7 or an earlier 1.12 release:** those launchers ask for a server that was never published. Use `pip install --upgrade prismnote`.
+
+On other systems, build from source with stable Rust and Node 20.19 or later:
+
+```bash
+git clone https://github.com/Mullassery/PrismNote
+cd PrismNote
+make build            # creates target/release/prismnote
+```
+
+Use `make build` rather than `cargo build` alone, which leaves out the web interface.
+
+## Features
+
+- **Jupyter-compatible notebooks.** Each notebook has its own Python kernel, variables carry over between cells, and errors show real tracebacks. Files are saved as valid nbformat 4.5.
+- **SQL cells.** Pick SQL as the cell language and choose a saved SQLite, DuckDB, PostgreSQL or MySQL connection. Or start a Python cell with a line containing only `%sql` to query your pandas DataFrames by name (needs `pip install duckdb`).
+- **Shell and Markdown.** Start a cell with `%sh`, `!command` or `%md`.
+- **Data tools.** Browse data files, profile columns and build charts without writing code.
+- **AI help, off by default.** Explain, fix, complete and edit code with Claude, OpenAI or a local Ollama model. Set it up in Settings.
+- **Git and a terminal** inside the app.
+- **Scheduled jobs**, with export to an Airflow DAG.
+
+## Who it's for
+
+- Data scientists and analysts who want notebooks and SQL in one place.
+- People who prefer a tool that runs locally instead of a hosted platform.
+
+## Limits to know about
+
+- **Cells run Python, SQL, shell and Markdown.** The language menu also lists R, Julia, Rust, Go and others, but choosing one only changes the highlighting. The code still runs as Python.
+- **Notebook cells are not sandboxed.** They run with your own permissions, as in Jupyter, so don't run code you don't trust. A Docker sandbox for Python, shell, JavaScript and Ruby exists, but only through the API.
+- **For one person on one machine.** The server listens on 127.0.0.1 only. Sign-in does not check passwords, so don't expose it to a network.
+- **A cell stops after 60 seconds**, and `input()` does not work.
+- **Kernels keep running** until you restart them or stop the server.
+- **Only through the API, with no screen in the app:** cloud storage, GitHub sync, dbt, Kubernetes and RunPod fine-tuning.
+- **Data-quality scores are placeholders**, not measurements.
+- **MongoDB is not supported.**
 
 ## Project status
 
-`v1.12.x` (PyPI). Active and CI-green for build/tests; the honest, current set of bugs and gaps is maintained in [docs/internal/ROADMAP_HONEST.md](docs/internal/ROADMAP_HONEST.md). Release history: [CHANGELOG.md](CHANGELOG.md) and GitHub Releases.
+Actively developed by a single maintainer. Changes in each version are in the [changelog](https://github.com/Mullassery/PrismNote/blob/main/CHANGELOG.md).
 
 ## What is tested
 
@@ -56,13 +86,14 @@ PrismNote is a data-science notebook served by a single executable: a Rust (Axum
 
 | Area | Tested | How | Not tested |
 |---|---|---|---|
-| Notebook kernel, files, permissions | **Well** | 190 Rust tests with a real Python kernel | No known gap |
+| Notebook kernel, files, permissions | **Well** | 190 Rust tests with a real Python kernel | Cells that run longer than a minute, recovery after a kernel crash |
 | SQLite and DuckDB cells | **Well** | Real databases | No known gap |
 | PostgreSQL cells | **Partly** | One round trip on a real server. The test passes without running when there is no server | Permissions, large results |
 | MySQL cells, Docker sandbox | **Partly** | The tests pass without running when there is no server or no Docker | They have not run in CI |
-| Web interface | **Partly** | 131 unit tests, and browser tests | Several people working at once |
+| Web interface | **Partly** | 131 unit tests, and 69 browser tests without a server | Several people working at once |
 | Python helpers (`security`, `rate_limit`, `sql_validator`) | **Partly** | Unit tests | Not connected to the server. `security` and `middleware` need FastAPI, which `pip install prismnote` does not add |
 | Cloud warehouses, Kubernetes, storage | **No** | Only the shape of requests | Real accounts |
+| Released binaries | **Partly** | Started and ran a cell on macOS (both processors) and Ubuntu 24.04 (both processors) | Windows: only that it starts |
 | Extras `sql`, `postgres`, `duckdb`, `cloud`, `spark` | **No** | No test | They cannot be installed at the moment |
 
 Last checked: 2026-12-27.
@@ -81,76 +112,41 @@ python -m prismnote.notebook_diff merge base.ipynb local.ipynb remote.ipynb --ou
 It never rewrites a notebook unless `merge` is explicitly called. Output-only
 changes are ignored by nbdime rather than shown as code changes.
 
-## Installation
+## Configuration
+
+Set AI providers and database connections in the app. For anything else, set environment variables before starting PrismNote; [`.env.example`](https://github.com/Mullassery/PrismNote/blob/main/.env.example) lists them. PrismNote does not read a `.env` file by itself.
+
+Notebooks are stored in `~/.prismnote/notebooks` unless you set `PRISMNOTE_DIR`. A notebook opened from another folder is saved back to that folder.
+
+Cloud warehouses (Snowflake, BigQuery, Redshift, Azure Synapse, Databricks, Athena, Presto and Trino) have connectors, but they have not been tested against real accounts.
+
+## Development
 
 ```bash
-pip install prismnote
-prismnote
+cargo run                                     # server on http://localhost:8000
+cd frontend && npm install && npm run dev     # interface on http://localhost:5173
 ```
-
-On first run, the thin Python launcher (`python/prismnote/_cli.py`) downloads the matching prebuilt server binary from [GitHub Releases](../PrismNote/releases) and execs it. Version 1.12.8 is the first with binaries for every supported platform, built by [`release.yml`](.github/workflows/release.yml): macOS (Apple Silicon and Intel), Linux (x86_64 and ARM64) and Windows (x86_64). Versions 1.12.1 to 1.12.7 cannot start, so upgrade. On other platforms, build from source:
-
-```bash
-git clone ../PrismNote
-cd PrismNote
-make build          # builds the frontend first and embeds it into the binary
-```
-
-`make build` is the only path that produces a binary that serves the UI (`target/release/prismnote`). A bare `cargo build --release` builds a backend with no frontend assets.
-
-Requirements: Rust (stable), Node 20.19+ (Vite 8), and Docker for sandboxed code execution.
-
-## Quick start
-
-```bash
-pip install prismnote
-prismnote             # serves the app; printed URL, default http://localhost:8000
-prismnote --port 9000 # or PRISMNOTE_PORT=9000; always binds 127.0.0.1
-prismnote --version
-```
-
-Create a notebook, add a SQL cell, and query, e.g., a local DuckDB file — or a Python cell and run it. Enable AI/config by copying [`.env.example`](.env.example) to `.env` (Google Sign-In and AI features are disabled until configured).
-
-## Usage
-
-- **SQL backends:** SQLite and DuckDB run embedded with no server required; PostgreSQL/MySQL need a reachable server. MongoDB returns an explicit not-implemented error.
-- **Sandboxed languages:** Python, Bash/shell, JavaScript (Node), Ruby — each run in a fresh, limited, disposable Docker container (requires Docker).
-- **Warehouse queries:** Snowflake, BigQuery, Redshift, Azure Synapse, Databricks, Athena, Presto, Trino via `crates/server/src/cloud_warehouse/`.
-- **Cloud storage:** S3, GCS, Azure Blob, Google Drive clients wired to the `/cloud-storage` API (unit-tested HTTP clients; automatic notebook-backup scheduling on top is not yet built).
-- **AI/MCP:** see [docs/guides/AI_MCP_INTEGRATION.md](docs/guides/AI_MCP_INTEGRATION.md) and the MCP examples in [`examples/`](examples/).
-- **Development:** backend on `http://localhost:8000` (`cargo run`); frontend dev server on `http://localhost:5173` (`cd frontend && npm install && npm run dev`).
 
 ## Documentation
 
-- [docs/README.md](docs/README.md) — documentation index
-- [Getting Started](docs/guides/GETTING_STARTED.md) · [Multi-Language Support](docs/guides/MULTI_LANGUAGE_SUPPORT.md) · [Multi-Terminal](docs/guides/MULTI_TERMINAL_GUIDE.md) · [Execution Backends](docs/guides/EXECUTION_BACKENDS.md)
-- [API Reference](docs/reference/API_REFERENCE.md) · [Settings](docs/reference/SETTINGS_REFERENCE.md) · [Security](SECURITY.md)
-- [docs/internal/ROADMAP_HONEST.md](docs/internal/ROADMAP_HONEST.md) — verified list of what's broken, untested, or not built
-
-## Known issues and deferred work
-
-**Blocked / failed:**
-- Idle kernel eviction.
-
-**Rejected / deferred:**
-- MongoDB, CRDT collaboration, and cloud SaaS.
-
-Full shipped/blocked/rejected detail: [`docs/internal/QUEUE_STATUS.md`](docs/internal/QUEUE_STATUS.md).
+- [docs/README.md](https://github.com/Mullassery/PrismNote/blob/main/docs/README.md) — documentation index
+- [Getting Started](https://github.com/Mullassery/PrismNote/blob/main/docs/guides/GETTING_STARTED.md) · [Multi-Language Support](https://github.com/Mullassery/PrismNote/blob/main/docs/guides/MULTI_LANGUAGE_SUPPORT.md) · [Multi-Terminal](https://github.com/Mullassery/PrismNote/blob/main/docs/guides/MULTI_TERMINAL_GUIDE.md) · [Execution Backends](https://github.com/Mullassery/PrismNote/blob/main/docs/guides/EXECUTION_BACKENDS.md)
+- [API Reference](https://github.com/Mullassery/PrismNote/blob/main/docs/reference/API_REFERENCE.md) · [Settings](https://github.com/Mullassery/PrismNote/blob/main/docs/reference/SETTINGS_REFERENCE.md) · [Security](https://github.com/Mullassery/PrismNote/blob/main/SECURITY.md)
+- [docs/internal/ROADMAP_HONEST.md](https://github.com/Mullassery/PrismNote/blob/main/docs/internal/ROADMAP_HONEST.md) — audit of open problems (written for 1.11.1)
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) (dev setup, real test/lint commands) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Security issues: report via [SECURITY.md](SECURITY.md), not public issues.
+See [CONTRIBUTING.md](https://github.com/Mullassery/PrismNote/blob/main/CONTRIBUTING.md) (dev setup, real test/lint commands) and [CODE_OF_CONDUCT.md](https://github.com/Mullassery/PrismNote/blob/main/CODE_OF_CONDUCT.md). Security issues: report via [SECURITY.md](https://github.com/Mullassery/PrismNote/blob/main/SECURITY.md), not public issues.
 
 ## Related projects
 
-- [MudFish](../MudFish) — Rust-native web crawling and intelligence engine; feed crawl results into notebooks and RAG pipelines
-- [ClusterAudienceKit](../ClusterAudienceKit) — RFM analysis, K-Means clustering, CLV, churn detection, and lookalikes for data science work
-- [PyReverseETL](../PyReverseETL) — quality-validated data activation with audit trail and lineage, a natural step after analysis
-- [PyInferenceManager](../PyInferenceManager) — multi-provider LLM inference executor, complements PrismNote's AI integration
-- [PyCustomerHub](../PyCustomerHub) — open-source, event-driven Customer Data & Engagement Platform (Rust + TypeScript)
+- [MudFish](https://github.com/Mullassery/MudFish) — Rust-native web crawling and intelligence engine; feed crawl results into notebooks and RAG pipelines
+- [ClusterAudienceKit](https://github.com/Mullassery/ClusterAudienceKit) — RFM analysis, K-Means clustering, CLV, churn detection, and lookalikes for data science work
+- [PyReverseETL](https://github.com/Mullassery/PyReverseETL) — quality-validated data activation with audit trail and lineage, a natural step after analysis
+- [PyInferenceManager](https://github.com/Mullassery/PyInferenceManager) — multi-provider LLM inference executor, complements PrismNote's AI integration
 
-[Browse all projects →](../Mullassery-profile)
+[Browse all projects →](https://github.com/Mullassery)
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE) for the full terms.
+Apache License 2.0. See [LICENSE](https://github.com/Mullassery/PrismNote/blob/main/LICENSE) for the full terms.
