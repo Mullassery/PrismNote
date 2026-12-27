@@ -180,10 +180,10 @@ no longer matches reality.
   implemented" errors rather than fabricating a session (no hidden
   failure mode; the now-archived `FEATURES_STATUS.md`'s claim that this was
   "production-ready" was false and that file has been archived).
-- **Data-quality scoring is hardcoded.** `lineage.rs:82` hardcodes
-  `data_quality_score: 0.95` with a `// TODO: calculate from quality
-  checks` comment; `api.rs:5971` has a matching TODO for fetching real
-  quality assertions. Already accurately flagged in README.
+- **Data-quality scoring is not implemented.** Until 2026-12-27 `/quality/score` and
+  `/quality/run-checks` returned a fixed 87.5 and invented check results, and lineage a
+  fixed 0.95. The endpoints, along with `/data/preview` and `/data/column-stats`, now
+  answer 501 and lineage returns `null`. Assertions are validated but not stored or run.
 - **Small UI TODOs (not implemented):**
   `frontend/src/components/GitHubSync.tsx:287` (auto-sync toggle),
   `frontend/src/components/UnifiedSearch.tsx:114` (result-type navigation),

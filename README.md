@@ -73,7 +73,7 @@ Use `make build` rather than `cargo build` alone, which leaves out the web inter
 - **A cell stops after 60 seconds**, and `input()` does not work.
 - **Kernels keep running** until you restart them or stop the server.
 - **Only through the API, with no screen in the app:** cloud storage, GitHub sync, dbt, Kubernetes and RunPod fine-tuning.
-- **Data-quality scores are placeholders**, not measurements.
+- **Data-quality scores and data-preview statistics are not implemented.** Their endpoints answer `501 Not Implemented`.
 - **MongoDB is not supported.**
 
 ## Project status

@@ -304,55 +304,22 @@ Define a data quality check rule.
   "name": "revenue_positive",
   "severity": "error",
   "created_at": "2026-07-14T10:30:00Z",
-  "message": "Quality assertion created"
+  "message": "Quality assertion validated but not stored or run"
 }
 ```
 
 ### Get Quality Score
 **GET** `/quality/score?table_id=<id>`
 
-Get overall data quality score (0-100) for a table.
-
-**Response:** `200 OK`
-```json
-{
-  "table_id": "sales_data",
-  "overall_quality_score": 87.5,
-  "passed_assertions": 7,
-  "failed_assertions": 1,
-  "warning_assertions": 0,
-  "recommendations": [
-    "Fix NULL values in email_address column",
-    "Add uniqueness check on user_id"
-  ]
-}
-```
-
 ### Run Quality Checks
 **GET** `/quality/run-checks?table_id=<id>`
 
-Execute all assertions for a table.
-
-**Response:** `200 OK`
+Neither is implemented. Both answer `501 Not Implemented`:
 ```json
 {
-  "table_id": "sales_data",
-  "checks_run": 8,
-  "passed": 7,
-  "failed": 1,
-  "duration_ms": 234,
-  "results": [
-    {
-      "check": "NOT NULL: email_address",
-      "status": "passed",
-      "rows_affected": 0
-    },
-    {
-      "check": "UNIQUE: user_id",
-      "status": "failed",
-      "rows_affected": 3
-    }
-  ]
+  "error": "not_implemented",
+  "message": "quality scores is not implemented: nothing was measured",
+  "table_id": "sales_data"
 }
 ```
 
