@@ -1,5 +1,9 @@
 # Deploying PrismNote on Google Cloud Platform
 
+> **This does not work.** PrismNote listens only on the computer it runs on, and hosting it is not
+> supported. The Docker image and compose files named below cannot be built or do not exist. This page
+> is kept as an early plan.
+
 Deploy PrismNote to GCP using Cloud Run (serverless) or GKE (Kubernetes) for production workloads.
 
 ## Architecture Decision

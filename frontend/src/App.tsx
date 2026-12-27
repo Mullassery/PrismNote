@@ -709,7 +709,11 @@ function App() {
         <CommandPalette commands={themeCommands} onClose={() => setOverlay(null)} placeholder="Select Color Theme…" />
       )}
       {overlay === 'settings' && (
-        <SettingsModal onClose={() => setOverlay(null)} theme={theme} setTheme={applyTheme} panels={panels} togglePanel={togglePanel} />
+        <SettingsModal
+          onClose={() => setOverlay(null)}
+          canAddAccounts={!!auth.status?.can_register && !!auth.user && !auth.user.local}
+          theme={theme} setTheme={applyTheme} panels={panels} togglePanel={togglePanel}
+        />
       )}
       <KeyboardShortcutsModal isOpen={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
     </div>

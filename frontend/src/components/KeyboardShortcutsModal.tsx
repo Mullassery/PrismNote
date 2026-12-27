@@ -13,6 +13,7 @@ const SHORTCUTS: Shortcut[] = [
   { category: 'Navigation', key: 'Cmd/Ctrl + K', action: 'Search', description: 'Global search across notebooks' },
   { category: 'Navigation', key: 'Cmd/Ctrl + Shift + P', action: 'Command Palette', description: 'Execute commands' },
   { category: 'Navigation', key: 'Cmd/Ctrl + E', action: 'Data Explorer', description: 'Explore and visualize data' },
+  { category: 'Navigation', key: 'Cmd/Ctrl + I', action: 'AI Assistant', description: 'Ask about the selected cell' },
   { category: 'Navigation', key: '?', action: 'Keyboard Shortcuts', description: 'Show this help' },
 
   // File Operations
@@ -23,8 +24,6 @@ const SHORTCUTS: Shortcut[] = [
   // Cell Operations
   { category: 'Cell', key: 'Shift + Enter', action: 'Execute Cell', description: 'Run current cell' },
   { category: 'Cell', key: 'Cmd/Ctrl + Shift + Enter', action: 'Run All Cells', description: 'Execute all cells in notebook' },
-  { category: 'Cell', key: 'Enter', action: 'New Cell', description: 'Create new cell below' },
-  { category: 'Cell', key: 'Backspace', action: 'Delete Cell', description: 'Delete current cell (when empty)' },
 
   // Editor
   { category: 'Editor', key: 'Cmd/Ctrl + Z', action: 'Undo', description: 'Undo last change' },

@@ -1,6 +1,6 @@
 import { useState, useMemo } from 'react'
-import { ChevronDown, Search, Zap, Eye, Share2, Info } from 'lucide-react'
-import { LANGUAGES, getLanguagesSorted, getInteropLanguages } from '../lib/languages'
+import { ChevronDown, Search, Zap } from 'lucide-react'
+import { LANGUAGES, getLanguagesSorted } from '../lib/languages'
 import type { CellLanguage } from '../lib/languages'
 
 interface LanguageSelectorProps {
@@ -18,9 +18,7 @@ export default function LanguageSelector({
 }: LanguageSelectorProps) {
   const [isOpen, setIsOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
-  const [showInterop, setShowInterop] = useState(false)
   const current = LANGUAGES[value]
-  const interopLangs = getInteropLanguages(value)
 
   const languagesByCategory = useMemo(() => {
     let categories = getLanguagesSorted().filter(({ languages }) =>
@@ -118,16 +116,6 @@ export default function LanguageSelector({
                               <Zap size={12} className="text-green-400" />
                             </span>
                           )}
-                          {config.features.visualization && (
-                            <span title="Visualizable">
-                              <Eye size={12} className="text-amber-400" />
-                            </span>
-                          )}
-                          {config.features.interop.length > 0 && (
-                            <span title="Has interop">
-                              <Share2 size={12} className="text-blue-400" />
-                            </span>
-                          )}
                         </div>
                       </div>
                       {showDetails && config.runtimes.length > 0 && (
@@ -143,40 +131,11 @@ export default function LanguageSelector({
             )}
           </div>
 
-          {/* Footer with Current Language Info */}
-          <div className="border-t border-slate-700 p-3 bg-slate-900 space-y-2">
-            <div className="flex items-center gap-2 text-xs text-slate-300">
-              {current.features.execution && (
-                <span className="px-2 py-1 rounded-full bg-green-500/10 text-green-400">
-                  Executable
-                </span>
-              )}
-              {current.features.visualization && (
-                <span className="px-2 py-1 rounded-full bg-amber-500/10 text-amber-400">
-                  Visualizable
-                </span>
-              )}
-            </div>
-
-            {/* Interop Info */}
-            {interopLangs.length > 0 && (
-              <div>
-                <button
-                  onClick={() => setShowInterop(!showInterop)}
-                  className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1"
-                >
-                  <Info size={12} />
-                  Interops with {interopLangs.length} language(s)
-                </button>
-                {showInterop && (
-                  <div className="text-xs text-slate-400 mt-1 pl-4 space-y-1">
-                    {interopLangs.map((lang) => (
-                      <div key={lang}>• {LANGUAGES[lang].name}</div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
+          {/* What the current language needs */}
+          <div className="border-t border-slate-700 p-3 bg-slate-900 text-xs text-slate-400">
+            {current.runtimes.length > 0
+              ? `${current.name} cells need ${current.runtimes.join(' or ')} on this computer, and do not share variables with other cells.`
+              : current.description}
           </div>
         </div>
       )}

@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react'
-import { X, Palette, Type, Columns3, Bot, Check, Loader2, Search } from 'lucide-react'
+import { X, Palette, Type, Columns3, Bot, Check, Loader2, Search, Users } from 'lucide-react'
 import { apiErrorMessage } from '../lib/errors'
 import { autoSaveOn, defaultCellLanguage, outputLimit, type DefaultCellLanguage } from '../lib/preferences'
 import { getAiConfig, setAiConfig, CLAUDE_MODELS, OPENAI_MODELS, webSearch } from '../api/ai'
 
+import AddAccount from './AddAccount'
+
 interface Props {
   onClose: () => void
+  /** Whether the person signed in may add accounts */
+  canAddAccounts: boolean
   theme: 'light' | 'dark'
   setTheme: (t: 'light' | 'dark') => void
   panels: { files: boolean; terminal: boolean; notebook: boolean }
@@ -51,7 +55,7 @@ function Toggle({ on, onClick }: { on: boolean; onClick: () => void }) {
   )
 }
 
-export default function SettingsModal({ onClose, theme, setTheme, panels, togglePanel }: Props) {
+export default function SettingsModal({ onClose, canAddAccounts, theme, setTheme, panels, togglePanel }: Props) {
   const [fontSize, setFontSize] = useState<number>(() => {
     // Reflect the current effective size: saved value → live CSS var → 14.
     const saved = parseInt(localStorage.getItem('pn-code-size') || '', 10)
@@ -354,6 +358,12 @@ export default function SettingsModal({ onClose, theme, setTheme, panels, toggle
               <span className="text-[11px] pn-faint">Tavily API key required in AI Provider section</span>
             </Row>
           </Section>
+
+          {canAddAccounts && (
+            <Section icon={<Users size={13} />} title="Accounts">
+              <AddAccount />
+            </Section>
+          )}
         </div>
       </div>
     </div>
