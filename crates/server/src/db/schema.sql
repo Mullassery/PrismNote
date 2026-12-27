@@ -160,3 +160,15 @@ INSERT OR IGNORE INTO users (user_id, email, password_hash, display_name, role)
     VALUES ('local', 'local', '', 'You', 'Admin');
 INSERT OR IGNORE INTO users (user_id, email, password_hash, display_name, role, is_active)
     VALUES ('unknown', 'unknown', '', 'Unknown', 'Guest', 0);
+
+-- Small JSON records: comments, catalog tables, lineage, quality checks, Rill
+-- projects, display settings. `scope` is the notebook one belongs to, if any.
+CREATE TABLE IF NOT EXISTS records (
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT '',
+    value TEXT NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_records_scope ON records(scope);

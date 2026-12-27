@@ -41,6 +41,12 @@ pub struct QualityAssertion {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Quote a table or column name for SQL.
+pub fn ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Builds checks as DuckDB queries whose first value is how many rows fail.
 pub struct AssertionEngine;
 
 impl AssertionEngine {
@@ -66,7 +72,8 @@ impl AssertionEngine {
     pub fn create_not_null_assertion(column: &str, table: &str) -> QualityAssertion {
         let sql = format!(
             "SELECT COUNT(*) as failures FROM {} WHERE {} IS NULL",
-            table, column
+            ident(table),
+            ident(column)
         );
         Self::create_assertion(
             &format!("{} is NOT NULL", column),
@@ -77,8 +84,9 @@ impl AssertionEngine {
 
     pub fn create_unique_assertion(column: &str, table: &str) -> QualityAssertion {
         let sql = format!(
-            "SELECT COUNT(*) as failures FROM {} GROUP BY {} HAVING COUNT(*) > 1",
-            table, column
+            "SELECT COUNT({1}) - COUNT(DISTINCT {1}) as failures FROM {0}",
+            ident(table),
+            ident(column)
         );
         Self::create_assertion(
             &format!("{} is UNIQUE", column),
@@ -90,7 +98,8 @@ impl AssertionEngine {
     pub fn create_positive_assertion(column: &str, table: &str) -> QualityAssertion {
         let sql = format!(
             "SELECT COUNT(*) as failures FROM {} WHERE {} <= 0",
-            table, column
+            ident(table),
+            ident(column)
         );
         Self::create_assertion(
             &format!("{} values are positive", column),
@@ -106,8 +115,11 @@ impl AssertionEngine {
         max: f64,
     ) -> QualityAssertion {
         let sql = format!(
-            "SELECT COUNT(*) as failures FROM {} WHERE {} < {} OR {} > {}",
-            table, column, min, column, max
+            "SELECT COUNT(*) as failures FROM {0} WHERE {1} < {2} OR {1} > {3}",
+            ident(table),
+            ident(column),
+            min,
+            max
         );
         Self::create_assertion(
             &format!("{} is in range [{}, {}]", column, min, max),
@@ -118,8 +130,10 @@ impl AssertionEngine {
 
     pub fn create_pattern_assertion(column: &str, table: &str, pattern: &str) -> QualityAssertion {
         let sql = format!(
-            "SELECT COUNT(*) as failures FROM {} WHERE {} NOT REGEXP '{}'",
-            table, column, pattern
+            "SELECT COUNT(*) as failures FROM {} WHERE NOT regexp_matches(CAST({} AS VARCHAR), '{}')",
+            ident(table),
+            ident(column),
+            pattern.replace('\'', "''")
         );
         Self::create_assertion(
             &format!("{} matches pattern '{}'", column, pattern),
@@ -134,8 +148,10 @@ impl AssertionEngine {
         max_age_hours: i32,
     ) -> QualityAssertion {
         let sql = format!(
-            "SELECT COUNT(*) as failures FROM {} WHERE {} < NOW() - INTERVAL {} HOUR",
-            table, column, max_age_hours
+            "SELECT COUNT(*) as failures FROM {} WHERE CAST({} AS TIMESTAMP) < CAST(NOW() AS TIMESTAMP) - INTERVAL {} HOUR",
+            ident(table),
+            ident(column),
+            max_age_hours
         );
         Self::create_assertion(
             &format!("{} data is fresh (< {} hours)", column, max_age_hours),

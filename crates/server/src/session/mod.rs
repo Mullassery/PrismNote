@@ -156,10 +156,11 @@ impl SessionManager {
 
     /// Cleanup expired sessions (run periodically)
     pub async fn cleanup_expired(&self) -> Result<u64> {
-        let result =
-            sqlx::query("UPDATE sessions SET is_active = 0 WHERE julianday(expires_at) <= julianday('now')")
-                .execute(&self.pool)
-                .await?;
+        let result = sqlx::query(
+            "UPDATE sessions SET is_active = 0 WHERE julianday(expires_at) <= julianday('now')",
+        )
+        .execute(&self.pool)
+        .await?;
 
         Ok(result.rows_affected())
     }

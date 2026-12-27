@@ -238,16 +238,19 @@ pub async fn get_favorite_queries(
 }
 
 /// Toggle favorite status
-pub async fn toggle_favorite(pool: &SqlitePool, query_id: &str) -> anyhow::Result<()> {
-    let toggle_query = "UPDATE saved_queries SET is_favorite = NOT is_favorite WHERE query_id = ?";
-
-    sqlx::query(toggle_query)
-        .bind(query_id)
-        .execute(pool)
-        .await?;
-
-    tracing::info!("Toggled favorite status for query {}", query_id);
-    Ok(())
+pub async fn toggle_favorite(
+    pool: &SqlitePool,
+    user_id: &str,
+    query_id: &str,
+) -> anyhow::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE saved_queries SET is_favorite = NOT is_favorite WHERE query_id = ? AND user_id = ?",
+    )
+    .bind(query_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
 }
 
 /// Update last used and increment run count
@@ -347,14 +350,15 @@ pub async fn search_queries(
 }
 
 /// Delete a saved query
-pub async fn delete_query(pool: &SqlitePool, query_id: &str) -> anyhow::Result<()> {
-    let delete_query = "DELETE FROM saved_queries WHERE query_id = ?";
-
-    sqlx::query(delete_query)
+pub async fn delete_query(
+    pool: &SqlitePool,
+    user_id: &str,
+    query_id: &str,
+) -> anyhow::Result<bool> {
+    let done = sqlx::query("DELETE FROM saved_queries WHERE query_id = ? AND user_id = ?")
         .bind(query_id)
+        .bind(user_id)
         .execute(pool)
         .await?;
-
-    tracing::info!("Deleted query {}", query_id);
-    Ok(())
+    Ok(done.rows_affected() > 0)
 }

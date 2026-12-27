@@ -48,6 +48,8 @@ pub struct AirflowManager {
     /// are Python files the scheduler parses from disk -- so `create_dag`
     /// can only really act when this is set.
     pub dags_folder: Option<String>,
+    /// Name and password, for an Airflow that does not use tokens.
+    password: Option<(String, String)>,
 }
 
 impl AirflowManager {
@@ -56,7 +58,35 @@ impl AirflowManager {
             airflow_url,
             api_token,
             dags_folder: None,
+            password: None,
         }
+    }
+
+    pub fn with_password(mut self, name: String, password: String) -> Self {
+        self.password = Some((name, password));
+        self
+    }
+
+    /// The newest run of a DAG, if it has ever run.
+    pub async fn latest_run(&self, dag_id: &str) -> Result<Option<DagRun>, String> {
+        let path = format!("/dags/{dag_id}/dagRuns?order_by=-execution_date&limit=1");
+        let resp = self
+            .request(&reqwest::Client::new(), reqwest::Method::GET, &path)
+            .send()
+            .await
+            .map_err(|e| format!("Airflow list runs request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("Airflow list runs failed ({status}): {body}"));
+        }
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("failed to parse Airflow list runs response: {e}"))?;
+        Ok(json["dag_runs"]
+            .get(0)
+            .map(|run| parse_dag_run(run, dag_id)))
     }
 
     pub fn with_dags_folder(mut self, dags_folder: String) -> Self {
@@ -74,6 +104,8 @@ impl AirflowManager {
         let mut req = client.request(method, url);
         if let Some(token) = &self.api_token {
             req = req.bearer_auth(token);
+        } else if let Some((name, password)) = &self.password {
+            req = req.basic_auth(name, Some(password));
         }
         req
     }
@@ -518,6 +550,23 @@ mod tests {
         assert_eq!(run.run_id, "manual__2026-01-01");
         assert_eq!(run.status, "queued");
         assert_eq!(run.execution_date, "2026-01-01T00:00:00+00:00");
+    }
+
+    #[tokio::test]
+    async fn latest_run_signs_in_with_a_password_and_allows_no_runs() {
+        let mut server = mockito::Server::new_async().await;
+        let mgr = AirflowManager::new(server.url(), None).with_password("me".into(), "pw".into());
+        let mock = server
+            .mock(
+                "GET",
+                "/api/v1/dags/d1/dagRuns?order_by=-execution_date&limit=1",
+            )
+            .match_header("authorization", "Basic bWU6cHc=")
+            .with_body(r#"{"dag_runs": []}"#)
+            .create_async()
+            .await;
+        assert!(mgr.latest_run("d1").await.unwrap().is_none());
+        mock.assert_async().await;
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ mod file_manager;
 mod files;
 mod github_integration;
 mod governance;
+mod integrations;
 mod jobs;
 mod k8s_deployment;
 mod kernel;
@@ -35,14 +36,15 @@ mod query_manager;
 mod query_validator;
 mod rbac;
 mod realtime_collab;
+mod records;
 mod rill_integration;
 mod scheduler;
-mod search_engine;
 mod session;
 mod spark_manager;
 mod sql_executor;
 mod sql_schema;
 mod versioning;
+mod workspace;
 mod ws;
 
 use axum::{
@@ -411,7 +413,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/ai/fine-tuning/jobs/:id", get(api::get_fine_tuning_job))
         .route(
             "/ai/fine-tuning/jobs/:id/start",
-            post(api::start_fine_tuning_job),
+            post(integrations::fine_tuning_not_supported),
         )
         .route(
             "/ai/fine-tuning/jobs/:id/cancel",
@@ -434,12 +436,23 @@ async fn main() -> anyhow::Result<()> {
             get(api::get_runpod_instances),
         )
         // Realtime collaboration (v0.4)
-        .route("/notebooks/:id/collaborate", post(api::join_collaboration))
+        .route(
+            "/notebooks/:id/collaborate",
+            post(workspace::join_collaboration),
+        )
         .route(
             "/notebooks/:id/collaborators",
-            get(api::get_active_collaborators),
+            get(workspace::get_active_collaborators),
         )
-        .route("/notebooks/:id/comments", post(api::post_comment))
+        .route(
+            "/notebooks/:id/comments",
+            get(workspace::list_comments).post(workspace::post_comment),
+        )
+        .route(
+            "/notebooks/:id/comments/:comment_id",
+            delete(workspace::delete_comment),
+        )
+        .route("/notebooks/:id/lineage", post(workspace::notebook_lineage))
         // File upload/download (v0.4)
         .route(
             "/notebooks/:id/files",
@@ -461,40 +474,48 @@ async fn main() -> anyhow::Result<()> {
         .route("/notebooks/:id/github/push", post(api::push_to_github))
         .route("/notebooks/:id/github/pull", post(api::pull_from_github))
         .route("/notebooks/:id/github/status", get(api::github_status))
-        // Output zoom and fullscreen
-        .route("/outputs/:output_id/zoom", put(api::set_output_zoom))
-        .route(
-            "/outputs/:output_id/fullscreen",
-            get(api::fullscreen_output),
-        )
-        .route("/outputs/:cell_id/zoom/reset", post(api::reset_output_zoom))
         // Typography and display settings
         .route(
             "/settings/display",
-            get(api::get_display_settings).put(api::update_display_settings),
+            get(workspace::get_display_settings).put(workspace::update_display_settings),
         )
         .route("/settings/fonts/mac", get(api::get_mac_compatible_fonts))
         // Kubernetes and Docker (v1.0)
-        .route("/infra/k8s/manifest", get(api::get_k8s_manifest))
-        .route("/infra/k8s/deploy", post(api::deploy_to_k8s))
-        .route("/infra/k8s/pods", get(api::get_k8s_pods))
-        .route("/infra/docker/compose", get(api::get_docker_compose))
+        .route(
+            "/infra/k8s/manifest",
+            get(integrations::hosting_not_supported),
+        )
+        .route(
+            "/infra/k8s/deploy",
+            post(integrations::hosting_not_supported),
+        )
+        .route("/infra/k8s/pods", get(integrations::hosting_not_supported))
+        .route(
+            "/infra/docker/compose",
+            get(integrations::hosting_not_supported),
+        )
         // dbt integration (v1.0)
-        .route("/notebooks/:id/dbt/models", get(api::list_dbt_models))
-        .route("/notebooks/:id/dbt/run", post(api::run_dbt_models))
-        .route("/notebooks/:id/dbt/test", post(api::run_dbt_tests))
-        .route("/dbt/config", get(api::get_dbt_project_yml))
+        .route(
+            "/notebooks/:id/dbt/models",
+            get(integrations::list_dbt_models),
+        )
+        .route("/notebooks/:id/dbt/run", post(integrations::run_dbt_models))
+        .route("/notebooks/:id/dbt/test", post(integrations::run_dbt_tests))
+        .route("/dbt/config", get(integrations::get_dbt_project_yml))
         // Airflow integration (v1.0)
-        .route("/airflow/dags", get(api::list_airflow_dags))
+        .route("/airflow/dags", get(integrations::list_airflow_dags))
         .route(
             "/airflow/dags/:dag_id/trigger",
-            post(api::trigger_airflow_dag),
+            post(integrations::trigger_airflow_dag),
         )
         .route(
             "/airflow/dags/:dag_id/status",
-            get(api::get_airflow_dag_status),
+            get(integrations::get_airflow_dag_status),
         )
-        .route("/airflow/generate-dag", post(api::generate_airflow_dag))
+        .route(
+            "/airflow/generate-dag",
+            post(integrations::generate_airflow_dag),
+        )
         // Docker container code execution (v1.0)
         .route("/docker/containers", get(api::list_docker_containers))
         .route(
@@ -539,7 +560,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/docker/sandbox/execute", post(api::execute_sandboxed_code))
         .route("/docker/sandbox/available", get(api::sandbox_availability))
         // Global search (v0.3)
-        .route("/search", post(api::search_notebooks))
+        .route("/search", post(workspace::search))
         // Authentication endpoints (v1.2.0)
         .route("/auth/status", get(accounts::status))
         .route("/auth/register", post(accounts::register))
@@ -603,38 +624,53 @@ async fn main() -> anyhow::Result<()> {
             post(api::toggle_query_favorite),
         )
         // Data Preview & Profiling (v1.2.1)
-        .route("/data/preview", post(api::get_data_preview_with_stats))
-        .route("/data/column-stats", get(api::get_column_statistics))
+        .route("/data/preview", post(workspace::preview_data))
+        .route("/data/column-stats", get(workspace::column_statistics))
         // Data Catalog & Governance (v1.3.0)
-        .route("/catalog/register", post(api::register_table))
-        .route("/catalog/list", get(api::list_catalog))
-        .route("/catalog/search", get(api::search_catalog))
-        .route("/lineage/add", post(api::add_lineage))
-        .route("/lineage/:table/:column", get(api::get_lineage))
-        .route("/governance/set", post(api::set_governance))
-        .route("/governance/pii-columns", get(api::get_pii_columns))
+        .route("/catalog/register", post(workspace::register_table))
+        .route("/catalog/list", get(workspace::list_catalog))
+        .route("/catalog/search", get(workspace::search_catalog))
+        .route("/catalog/scan", post(workspace::scan_catalog))
+        .route(
+            "/catalog/:catalog_id",
+            delete(workspace::delete_catalog_entry),
+        )
+        .route("/lineage/add", post(workspace::add_lineage))
+        .route("/lineage/:table/:column", get(workspace::get_lineage))
+        .route("/governance/set", post(workspace::set_governance))
+        .route("/governance/pii-columns", get(workspace::get_pii_columns))
         // PII Detection & Quality Assertions (v1.3.0 Phase 4)
         .route("/pii/detect", post(api::detect_pii))
         .route("/pii/detect-batch", post(api::detect_batch_pii))
-        .route("/quality/assertion", post(api::create_quality_assertion))
-        .route("/quality/score", get(api::get_quality_score))
-        .route("/quality/run-checks", get(api::run_quality_checks))
+        .route(
+            "/quality/assertion",
+            post(workspace::create_quality_assertion),
+        )
+        .route(
+            "/quality/assertion/:id",
+            delete(workspace::delete_quality_assertion),
+        )
+        .route("/quality/score", get(workspace::get_quality_score))
+        .route("/quality/run-checks", get(workspace::run_quality_checks))
         // Rill Data OSS Integration
         .route(
             "/rill/projects",
-            post(api::create_rill_project).get(api::list_rill_projects),
+            post(workspace::create_rill_project).get(workspace::list_rill_projects),
         )
-        .route("/rill/projects/:project_id", get(api::get_rill_project))
+        .route(
+            "/rill/projects/:project_id",
+            get(workspace::get_rill_project),
+        )
         .route(
             "/rill/projects/:project_id/export",
-            get(api::export_rill_project),
+            get(workspace::export_rill_project),
         )
-        .route("/rill/dashboards", post(api::create_rill_dashboard))
+        .route("/rill/dashboards", post(workspace::create_rill_dashboard))
         .route(
             "/rill/dashboards/:project_id/:dashboard_id/embed",
-            get(api::embed_rill_dashboard),
+            get(workspace::embed_rill_dashboard),
         )
-        .route("/rill/tiles", post(api::add_rill_tile))
+        .route("/rill/tiles", post(workspace::add_rill_tile))
         // An unknown API path must be an error, not the web page with a 200.
         .fallback(|| async {
             (

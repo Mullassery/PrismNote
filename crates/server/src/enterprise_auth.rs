@@ -455,10 +455,16 @@ mod tests {
     fn a_refresh_token_is_not_an_access_token() {
         let manager = EnterpriseAuthManager::new("secret".to_string());
         let issued = manager.generate_jwt("u1", "s1").unwrap();
-        let claims = manager.validate_jwt(&issued.access_token, "access").unwrap();
+        let claims = manager
+            .validate_jwt(&issued.access_token, "access")
+            .unwrap();
         assert_eq!((claims.sub.as_str(), claims.sid.as_str()), ("u1", "s1"));
-        assert!(manager.validate_jwt(&issued.refresh_token, "refresh").is_ok());
-        assert!(manager.validate_jwt(&issued.refresh_token, "access").is_err());
+        assert!(manager
+            .validate_jwt(&issued.refresh_token, "refresh")
+            .is_ok());
+        assert!(manager
+            .validate_jwt(&issued.refresh_token, "access")
+            .is_err());
         let other = EnterpriseAuthManager::new("other".to_string());
         assert!(other.validate_jwt(&issued.access_token, "access").is_err());
     }

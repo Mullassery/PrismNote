@@ -211,7 +211,12 @@ mod tests {
         }
         let count = |action: Option<&'static str>| {
             let pool = pool.clone();
-            async move { query_logs(&pool, None, action, None, 10, 0).await.unwrap().1 }
+            async move {
+                query_logs(&pool, None, action, None, 10, 0)
+                    .await
+                    .unwrap()
+                    .1
+            }
         };
         assert_eq!(count(None).await, 2);
         assert_eq!(count(Some("O'Brien")).await, 1);

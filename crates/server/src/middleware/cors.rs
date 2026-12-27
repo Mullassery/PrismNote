@@ -93,11 +93,7 @@ pub async fn origin_guard(req: Request<Body>, next: Next) -> Response {
     if state_changing || websocket {
         if let Some(origin) = req.headers().get(header::ORIGIN) {
             if !origin.to_str().is_ok_and(origin_is_local) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    "Cross-origin request blocked",
-                )
-                    .into_response();
+                return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
             }
         }
     }

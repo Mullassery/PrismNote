@@ -43,7 +43,7 @@ pub fn notebook_exists(state: &AppState, id: &str) -> bool {
 }
 
 /// The notebooks `user` can open: for an administrator, all of them.
-async fn visible_notebooks(state: &AppState, user: &CurrentUser) -> Vec<Notebook> {
+pub async fn visible_notebooks(state: &AppState, user: &CurrentUser) -> Vec<Notebook> {
     let all = crate::files::list_notebooks(&state.notebooks_dir)
         .into_iter()
         .map(|(_, notebook)| notebook);
@@ -121,6 +121,7 @@ pub async fn delete_notebook(
     match std::fs::remove_file(notebook_file(&state, &id)) {
         Ok(_) => {
             // Its shares and history go with it.
+            let _ = crate::records::remove_scope(&state.db_pool, &id).await;
             let _ = sqlx::query("DELETE FROM notebooks WHERE notebook_id = ?")
                 .bind(&id)
                 .execute(&state.db_pool)
@@ -327,7 +328,35 @@ fn value_to_output(out: serde_json::Value) -> Output {
     }
 }
 
+/// Add a run to the notebook's history. A failure to do so is only logged: the
+/// cell did run.
+async fn remember_run(
+    pool: &sqlx::SqlitePool,
+    mut record: crate::execution::ExecutionRecord,
+    took: std::time::Duration,
+    outputs: &[serde_json::Value],
+) {
+    record = record.with_duration(took.as_millis() as i64);
+    if let Some(e) = outputs.iter().find(|o| o["output_type"] == "error") {
+        let part = |key: &str| e[key].as_str().unwrap_or_default().to_string();
+        let message: String = format!("{}: {}", part("ename"), part("evalue"))
+            .chars()
+            .take(1000)
+            .collect();
+        record = record.with_error(&message);
+    }
+    let saved = async {
+        // The history refers to the notebook's row, which a file has none of yet.
+        crate::middleware::ownership::claim_for_local(pool, &record.notebook_id).await?;
+        crate::execution::record_execution(pool, &record).await
+    };
+    if let Err(e) = saved.await {
+        tracing::warn!("Could not add a run to the history: {e}");
+    }
+}
+
 pub async fn execute_cell(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(req): Json<ExecuteCellRequest>,
@@ -446,16 +475,25 @@ pub async fn execute_cell(
 
     // In a task of its own, so that a page reload does not abandon the cell
     // halfway through its exchange with the kernel.
+    let mut record =
+        crate::execution::ExecutionRecord::new(id.clone(), req.cell_id.clone(), user.user_id)
+            .with_code_preview(&code);
+    let pool = state.db_pool.clone();
     let run = tokio::spawn(async move {
         let mut kernel = handle.manager.lock().await;
+        let start = std::time::Instant::now();
         let cell = crate::jobs::JobCell {
             source: code,
             language: req.language,
             sql_connection: req.sql_connection,
         };
         let outputs = run_cell(&mut kernel, &cell, Some(stream)).await;
+        let execution_count = kernel.execution_count();
+        drop(kernel);
+        record.execution_count = Some(execution_count as i32);
+        remember_run(&pool, record, start.elapsed(), &outputs).await;
         ExecuteCellResponse {
-            execution_count: kernel.execution_count(),
+            execution_count,
             outputs: outputs.into_iter().map(value_to_output).collect(),
         }
     });
@@ -512,27 +550,6 @@ pub async fn terminal_exec(
         Err(e) => (format!("prismnote: {e}"), -1),
     };
     Json(serde_json::json!({ "output": output.trim_end_matches('\n'), "exit_code": code }))
-}
-
-async fn execute_sql_cell(
-    code: &str,
-    _state: &Arc<AppState>,
-) -> anyhow::Result<Vec<serde_json::Value>> {
-    let sql_code = code
-        .trim()
-        .strip_prefix("--sql")
-        .or_else(|| code.trim().strip_prefix("%sql"))
-        .unwrap_or(code)
-        .trim();
-
-    // Placeholder for SQL execution
-    // Full implementation would parse connection ID and execute via database manager
-
-    Ok(vec![json!({
-        "output_type": "stream",
-        "name": "stdout",
-        "text": format!("SQL Query (v0.2 feature): {}\n\n[Full SQL execution coming in v0.2 - configure database connections]", sql_code)
-    })])
 }
 
 #[derive(Serialize)]
@@ -1920,47 +1937,99 @@ async fn explore_dispatch(
     }
 }
 
+async fn explore_as(
+    user: CurrentUser,
+    state: Arc<AppState>,
+    req: serde_json::Value,
+    op: &str,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(id) = req["notebook_id"].as_str() {
+        if let Err(refused) = crate::workspace::check_access(&state, &user, id, false).await {
+            return refused;
+        }
+    }
+    explore_dispatch(state, req, op).await
+}
+
+/// Ask a notebook's kernel about its data: `op` is one of the kernel's explore
+/// operations.
+pub async fn explore(
+    state: &Arc<AppState>,
+    notebook_id: &str,
+    op: &str,
+    mut req: serde_json::Value,
+) -> Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)> {
+    req["notebook_id"] = json!(notebook_id);
+    match explore_dispatch(state.clone(), req, op).await {
+        (StatusCode::OK, Json(value)) => Ok(value),
+        failure => Err(failure),
+    }
+}
+
+/// The saved databases and warehouses: id, name and kind.
+pub fn saved_connections() -> Vec<(String, String, String)> {
+    let databases = load_databases()
+        .into_iter()
+        .map(|c| (c.id, c.name, kind_name(&c.db_type)));
+    let warehouses = load_warehouses()
+        .into_iter()
+        .map(|c| (c.id, c.name, kind_name(&c.warehouse_type)));
+    databases.chain(warehouses).collect()
+}
+
+fn kind_name(kind: &impl Serialize) -> String {
+    let text = serde_json::to_value(kind).unwrap_or_default();
+    text.as_str().unwrap_or_default().to_string()
+}
+
 pub async fn explore_overview(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "overview").await
+    explore_as(user, state, req, "overview").await
 }
 pub async fn explore_schema(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "schema").await
+    explore_as(user, state, req, "schema").await
 }
 pub async fn explore_describe(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "describe").await
+    explore_as(user, state, req, "describe").await
 }
 pub async fn explore_lineage(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "lineage").await
+    explore_as(user, state, req, "lineage").await
 }
 pub async fn explore_page(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "page").await
+    explore_as(user, state, req, "page").await
 }
 pub async fn explore_profile(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "profile").await
+    explore_as(user, state, req, "profile").await
 }
 pub async fn explore_aggregate(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "aggregate").await
+    explore_as(user, state, req, "aggregate").await
 }
 
 /// Generate reproducible pandas code for the current Data Explorer view (source
@@ -3031,20 +3100,6 @@ pub async fn get_fine_tuning_job(
     }
 }
 
-pub async fn start_fine_tuning_job(
-    Path(job_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let mut manager = training().lock().await;
-
-    match manager.start_job(&job_id).await {
-        Ok(job) => (StatusCode::OK, Json(json!(job))),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": e.to_string()})),
-        ),
-    }
-}
-
 pub async fn cancel_fine_tuning_job(
     Path(job_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
@@ -3112,163 +3167,85 @@ pub async fn get_runpod_instances() -> (StatusCode, Json<serde_json::Value>) {
 }
 
 // Realtime collaboration endpoints
+// Files kept with a notebook. Sent and received as they are, not as JSON.
+fn notebook_files(state: &AppState) -> crate::file_manager::FileManager {
+    let notebooks = std::path::Path::new(&state.notebooks_dir);
+    let base = notebooks.parent().unwrap_or(std::path::Path::new("."));
+    crate::file_manager::FileManager::new(base.to_path_buf())
+}
+
+type FileFailure = (StatusCode, Json<serde_json::Value>);
+
+fn file_failure(status: StatusCode, message: String) -> FileFailure {
+    (status, Json(json!({ "error": message })))
+}
+
 #[derive(Deserialize)]
-pub struct JoinCollaborationRequest {
-    pub notebook_id: String,
-    pub user_id: String,
-    pub user_name: String,
-}
-
-pub async fn join_collaboration(
-    Json(req): Json<JoinCollaborationRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "joined",
-            "session_id": Uuid::new_v4().to_string(),
-            "notebook_id": req.notebook_id,
-            "user_id": req.user_id,
-            "message": "Real-time collaboration session started (v0.4 feature)"
-        })),
-    )
-}
-
-pub async fn get_active_collaborators(
-    Path(notebook_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "notebook_id": notebook_id,
-            "collaborators": [],
-            "feature_status": "WebSocket infrastructure ready for v0.4"
-        })),
-    )
-}
-
-pub async fn post_comment(
-    Path(notebook_id): Path<String>,
-    Json(req): Json<serde_json::Value>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let comment_id = Uuid::new_v4().to_string();
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "comment_id": comment_id,
-            "notebook_id": notebook_id,
-            "cell_id": req.get("cell_id"),
-            "content": req.get("content"),
-            "author_id": req.get("author_id"),
-            "created_at": chrono::Local::now().to_rfc3339(),
-            "feature_status": "Comments infrastructure ready for v0.4"
-        })),
-    )
-}
-
-// File upload/download endpoints
-#[derive(Deserialize)]
-pub struct FileUploadRequest {
+pub struct UploadQuery {
     pub filename: String,
-    pub content: String,
-    pub mime_type: String,
 }
 
+/// `POST /notebooks/:id/files?filename=data.csv` with the file as the body.
 pub async fn upload_file(
     State(state): State<Arc<AppState>>,
     Path(notebook_id): Path<String>,
-    Json(req): Json<FileUploadRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let content_bytes = req.content.into_bytes();
-    let file_manager = crate::file_manager::FileManager::new(
-        std::path::PathBuf::from(&state.notebooks_dir)
-            .parent()
-            .unwrap_or(&std::path::PathBuf::from("."))
-            .to_path_buf(),
-    );
-
-    match file_manager
-        .upload_file(
-            &notebook_id,
-            &req.filename,
-            content_bytes,
-            req.mime_type,
-            "user".to_string(),
-        )
-        .await
-    {
-        Ok(metadata) => (
-            StatusCode::CREATED,
-            Json(
-                serde_json::to_value(&metadata).unwrap_or(json!({"error": "serialization failed"})),
-            ),
-        ),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+    Query(query): Query<UploadQuery>,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<crate::file_manager::FileMetadata>), FileFailure> {
+    if !notebook_exists(&state, &notebook_id) {
+        return Err(file_failure(
+            StatusCode::NOT_FOUND,
+            "Save the notebook first".to_string(),
+        ));
     }
+    let saved = notebook_files(&state)
+        .upload_file(&notebook_id, &query.filename, &body)
+        .await
+        .map_err(|e| file_failure(StatusCode::BAD_REQUEST, e))?;
+    Ok((StatusCode::CREATED, Json(saved)))
 }
 
 pub async fn download_file(
     State(state): State<Arc<AppState>>,
     Path((notebook_id, file_id)): Path<(String, String)>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let file_manager = crate::file_manager::FileManager::new(
-        std::path::PathBuf::from(&state.notebooks_dir)
-            .parent()
-            .unwrap_or(&std::path::PathBuf::from("."))
-            .to_path_buf(),
-    );
-
-    match file_manager.download_file(&notebook_id, &file_id).await {
-        Ok(_content) => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "success",
-                "file_id": file_id,
-                "notebook_id": notebook_id
-            })),
-        ),
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e}))),
-    }
+) -> Result<axum::response::Response, FileFailure> {
+    let (name, content) = notebook_files(&state)
+        .download_file(&notebook_id, &file_id)
+        .await
+        .map_err(|e| file_failure(StatusCode::NOT_FOUND, e))?;
+    let name = urlencoding::encode(&name).into_owned();
+    axum::response::Response::builder()
+        // Never shown as a page of this site, whatever is in it.
+        .header("content-type", "application/octet-stream")
+        .header("x-content-type-options", "nosniff")
+        .header(
+            "content-disposition",
+            format!("attachment; filename*=UTF-8''{name}"),
+        )
+        .body(axum::body::Body::from(content))
+        .map_err(|e| file_failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 pub async fn list_files(
     State(state): State<Arc<AppState>>,
     Path(notebook_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let file_manager = crate::file_manager::FileManager::new(
-        std::path::PathBuf::from(&state.notebooks_dir)
-            .parent()
-            .unwrap_or(&std::path::PathBuf::from("."))
-            .to_path_buf(),
-    );
-
-    match file_manager.list_files(&notebook_id).await {
-        Ok(files) => (
-            StatusCode::OK,
-            Json(json!({
-                "notebook_id": notebook_id,
-                "files": files
-            })),
-        ),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))),
-    }
+) -> Result<Json<serde_json::Value>, FileFailure> {
+    let files = notebook_files(&state)
+        .list_files(&notebook_id)
+        .await
+        .map_err(|e| file_failure(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({ "notebook_id": notebook_id, "files": files })))
 }
 
 pub async fn delete_file(
     State(state): State<Arc<AppState>>,
     Path((notebook_id, file_id)): Path<(String, String)>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let file_manager = crate::file_manager::FileManager::new(
-        std::path::PathBuf::from(&state.notebooks_dir)
-            .parent()
-            .unwrap_or(&std::path::PathBuf::from("."))
-            .to_path_buf(),
-    );
-
-    match file_manager.delete_file(&notebook_id, &file_id).await {
-        Ok(_) => (StatusCode::NO_CONTENT, Json(json!({"status": "deleted"}))),
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e}))),
-    }
+) -> Result<StatusCode, FileFailure> {
+    notebook_files(&state)
+        .delete_file(&notebook_id, &file_id)
+        .await
+        .map_err(|e| file_failure(StatusCode::NOT_FOUND, e))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // Cloud storage endpoints
@@ -3633,124 +3610,7 @@ pub async fn github_status(
 }
 
 // Output zoom and fullscreen endpoints
-#[derive(Deserialize)]
-pub struct ZoomRequest {
-    pub zoom_level: f32,
-}
-
-pub async fn set_output_zoom(
-    Path(cell_id): Path<String>,
-    Json(req): Json<ZoomRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let renderer = crate::output_renderer::OutputRenderer::new();
-    let clamped_zoom = renderer.set_zoom(1.0, req.zoom_level - 1.0);
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "cell_id": cell_id,
-            "zoom_level": clamped_zoom,
-            "min_zoom": renderer.min_zoom,
-            "max_zoom": renderer.max_zoom
-        })),
-    )
-}
-
-pub async fn fullscreen_output(
-    Path(output_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "output_id": output_id,
-            "status": "fullscreen_ready",
-            "features": [
-                "Zoom in/out with +/- buttons",
-                "Pan with mouse drag",
-                "Download as image",
-                "Copy to clipboard",
-                "Auto-fit width"
-            ],
-            "keyboard_shortcuts": {
-                "plus": "Zoom in",
-                "minus": "Zoom out",
-                "0": "Reset zoom",
-                "f": "Fit to width",
-                "esc": "Exit fullscreen"
-            }
-        })),
-    )
-}
-
-pub async fn reset_output_zoom(
-    Path(cell_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "cell_id": cell_id,
-            "zoom_level": 1.0,
-            "status": "reset"
-        })),
-    )
-}
-
 // Typography and display settings
-#[derive(Deserialize)]
-pub struct DisplaySettingsRequest {
-    pub font_size: Option<u32>,
-    pub font_family: Option<String>,
-    pub line_height: Option<f32>,
-    pub theme: Option<String>,
-}
-
-pub async fn get_display_settings() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "font_size": 14,
-            "font_family": "Roboto Mono",
-            "line_height": 1.6,
-            "theme": "dark",
-            "available_fonts": {
-                "mac_only": {
-                    "warning": "MACOS ONLY - Not available on Linux/Windows",
-                    "fonts": ["Monaco", "Menlo", "SF Mono"]
-                },
-                "cross_platform": {
-                    "note": "Available on Windows, macOS, and Linux",
-                    "fonts": [
-                        "Courier New",
-                        "Inconsolata",
-                        "Roboto Mono",
-                        "Source Code Pro",
-                        "JetBrains Mono",
-                        "IBM Plex Mono",
-                        "Cascadia Code"
-                    ]
-                }
-            },
-            "current_platform_recommendation": "Roboto Mono (cross-platform) or Cascadia Code",
-            "note": "If you select a macOS-only font on Linux/Windows, the system will automatically fallback to Courier New or system monospace"
-        })),
-    )
-}
-
-pub async fn update_display_settings(
-    Json(req): Json<DisplaySettingsRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "font_size": req.font_size.unwrap_or(14),
-            "font_family": req.font_family.unwrap_or("Monaco".to_string()),
-            "line_height": req.line_height.unwrap_or(1.6),
-            "theme": req.theme.unwrap_or("dark".to_string()),
-            "status": "settings_updated"
-        })),
-    )
-}
-
 pub async fn get_mac_compatible_fonts() -> (StatusCode, Json<serde_json::Value>) {
     (
         StatusCode::OK,
@@ -3856,158 +3716,8 @@ pub async fn get_mac_compatible_fonts() -> (StatusCode, Json<serde_json::Value>)
 }
 
 // Kubernetes deployment endpoints
-pub async fn get_k8s_manifest() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "manifest_generated",
-            "feature_status": "Kubernetes deployment ready for v1.0",
-            "includes": ["Deployment", "Service", "Ingress"],
-            "resources": ["CPU requests/limits", "Memory requests/limits"],
-            "note": "Multi-tenant Kubernetes support coming v1.0"
-        })),
-    )
-}
-
-pub async fn deploy_to_k8s(
-    Json(_req): Json<serde_json::Value>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "status": "deploying",
-            "feature_status": "Kubernetes deployment coming v1.0",
-            "namespace": "default",
-            "message": "Use kubectl apply -f manifest.yaml to deploy"
-        })),
-    )
-}
-
-pub async fn get_k8s_pods() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "pods": [],
-            "feature_status": "Pod monitoring coming v1.0"
-        })),
-    )
-}
-
-pub async fn get_docker_compose() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "docker_compose": crate::k8s_deployment::DockerManager::generate_docker_compose(),
-            "status": "compose_generated",
-            "usage": "docker-compose up -d"
-        })),
-    )
-}
-
 // dbt integration endpoints
-pub async fn list_dbt_models(
-    Path(_notebook_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "models": [],
-            "feature_status": "dbt integration ready for v1.0"
-        })),
-    )
-}
-
-pub async fn run_dbt_models(
-    Path(_notebook_id): Path<String>,
-    Json(_req): Json<serde_json::Value>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "status": "running",
-            "feature_status": "dbt execution ready for v1.0",
-            "message": "Configure dbt project path in settings"
-        })),
-    )
-}
-
-pub async fn run_dbt_tests(
-    Path(_notebook_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "tests_passed": 0,
-            "tests_failed": 0,
-            "feature_status": "dbt testing ready for v1.0"
-        })),
-    )
-}
-
-pub async fn get_dbt_project_yml() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "project_yml": crate::dbt_integration::DbtManager::generate_profiles_yml(),
-            "feature_status": "dbt configuration ready for v1.0"
-        })),
-    )
-}
-
 // Airflow integration endpoints
-pub async fn list_airflow_dags() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "dags": [],
-            "feature_status": "Airflow integration ready for v1.0"
-        })),
-    )
-}
-
-pub async fn trigger_airflow_dag(
-    Path(_dag_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "status": "triggered",
-            "feature_status": "Airflow DAG execution ready for v1.0",
-            "message": "Configure Airflow URL in settings"
-        })),
-    )
-}
-
-pub async fn get_airflow_dag_status(
-    Path(_dag_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "dag_id": _dag_id,
-            "status": "unknown",
-            "feature_status": "Airflow monitoring ready for v1.0"
-        })),
-    )
-}
-
-pub async fn generate_airflow_dag(
-    Json(req): Json<serde_json::Value>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let dag_name = req
-        .get("dag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("new_dag");
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "dag_code": crate::airflow_integration::AirflowManager::generate_python_dag(dag_name),
-            "feature_status": "Airflow DAG generation ready for v1.0"
-        })),
-    )
-}
-
 // Docker container code execution endpoints
 pub async fn list_docker_containers() -> (StatusCode, Json<serde_json::Value>) {
     let executor = crate::docker_executor::DockerExecutor::new(None);
@@ -4443,126 +4153,6 @@ pub async fn sandbox_availability() -> (StatusCode, Json<serde_json::Value>) {
 }
 
 // Global Search endpoints
-#[derive(Deserialize)]
-pub struct SearchRequest {
-    pub query: String,
-    pub filters: Vec<String>,
-}
-
-#[derive(Serialize)]
-pub struct SearchResponse {
-    pub results: Vec<crate::search_engine::SearchResult>,
-    pub total: usize,
-    pub execution_time_ms: u64,
-}
-
-pub async fn search_notebooks(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<SearchRequest>,
-) -> (StatusCode, Json<SearchResponse>) {
-    let start = std::time::Instant::now();
-
-    // Load all notebooks
-    let mut all_items = Vec::new();
-    for (path, nb) in crate::files::list_notebooks(&state.notebooks_dir) {
-        let path = path.to_string_lossy().to_string();
-        let item = |id, title, content, context| crate::search_engine::SearchableItem {
-            id,
-            title,
-            category: crate::search_engine::SearchCategory::Notebook,
-            content,
-            context,
-            path: Some(path.clone()),
-            timestamp: Some(chrono::Utc::now()),
-        };
-        all_items.push(item(
-            nb.id.clone(),
-            nb.name.clone(),
-            format!("Notebook: {}", nb.name),
-            None,
-        ));
-        for (idx, cell) in nb.cells.iter().enumerate() {
-            let content = cell.source.join("");
-            if !content.is_empty() {
-                all_items.push(item(
-                    format!("{}-cell-{}", nb.id, idx),
-                    format!("Cell {} in {}", idx + 1, nb.name),
-                    content,
-                    Some(nb.name.clone()),
-                ));
-            }
-        }
-    }
-
-    // Simple text-based search (full Tantivy implementation in next iteration)
-    let query_lower = req.query.to_lowercase();
-    let mut results: Vec<crate::search_engine::SearchResult> = all_items
-        .iter()
-        .filter_map(|item| {
-            let title_match = item.title.to_lowercase().contains(&query_lower);
-            let content_match = item.content.to_lowercase().contains(&query_lower);
-            let context_match = item
-                .context
-                .as_ref()
-                .map(|c| c.to_lowercase().contains(&query_lower))
-                .unwrap_or(false);
-
-            if title_match || content_match || context_match {
-                let mut score = 0.5;
-                if title_match {
-                    score += 0.3;
-                }
-                if content_match {
-                    score += 0.1;
-                }
-                if context_match {
-                    score += 0.1;
-                }
-
-                // Check filters
-                let category_str = item.category.to_string();
-                let matches_filter = req.filters.is_empty() || req.filters.contains(&category_str);
-
-                if matches_filter {
-                    Some(crate::search_engine::SearchResult {
-                        id: item.id.clone(),
-                        title: item.title.clone(),
-                        category: item.category.clone(),
-                        content: item.content.clone(),
-                        context: item.context.clone(),
-                        path: item.path.clone(),
-                        timestamp: item.timestamp.map(|t| t.to_rfc3339()),
-                        score: (score as f32).min(1.0),
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // Sort by score (descending)
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let total = results.len();
-    let execution_time_ms = start.elapsed().as_millis() as u64;
-
-    (
-        StatusCode::OK,
-        Json(SearchResponse {
-            results,
-            total,
-            execution_time_ms,
-        }),
-    )
-}
-
 // ════════════════════════════════════════════════════════════════════════════
 // Authentication Endpoints (v1.2.0)
 // ════════════════════════════════════════════════════════════════════════════
@@ -5326,23 +4916,66 @@ pub async fn clear_cache(
 #[derive(Deserialize)]
 pub struct AutocompleteRequest {
     pub prefix: String,
+    /// The database the cell queries.
+    pub connection_id: Option<String>,
+    /// Without a connection: suggest this notebook's DataFrames.
+    pub notebook_id: Option<String>,
 }
 
-/// Get SQL autocomplete suggestions
-pub async fn sql_complete(
-    Json(req): Json<AutocompleteRequest>,
-) -> Json<Vec<crate::sql_schema::CompletionSuggestion>> {
-    // Get current database schema (empty for now, will integrate with DuckDB later)
-    let schema = match crate::sql_schema::get_database_schema().await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("Failed to get database schema: {}", e);
-            crate::sql_schema::SchemaInfo { tables: vec![] }
+/// The tables of a saved database, kept for a minute: this is asked for on
+/// every few keystrokes.
+async fn database_schema(state: &Arc<AppState>, id: &str) -> Option<crate::sql_schema::SchemaInfo> {
+    type Known =
+        std::collections::HashMap<String, (std::time::Instant, crate::sql_schema::SchemaInfo)>;
+    static KNOWN: std::sync::OnceLock<tokio::sync::Mutex<Known>> = std::sync::OnceLock::new();
+    let mut known = KNOWN.get_or_init(Default::default).lock().await;
+    if let Some((at, schema)) = known.get(id) {
+        if at.elapsed().as_secs() < 60 {
+            return Some(schema.clone());
         }
-    };
+    }
+    let conn = load_databases().into_iter().find(|c| c.id == id)?;
+    let sql = crate::sql_schema::columns_query(&conn.db_type)?;
+    let code = db_query_py(&conn, sql).ok()?;
+    // A database that cannot be reached is not asked again for a minute either.
+    let rows = query_via_kernel(state, &code).await.unwrap_or_default().1;
+    let schema = crate::sql_schema::schema_from_rows(&rows);
+    known.insert(id.to_string(), (std::time::Instant::now(), schema.clone()));
+    Some(schema)
+}
 
-    let suggestions = crate::sql_schema::generate_suggestions(&schema, &req.prefix);
-    Json(suggestions)
+pub async fn sql_complete(
+    user: CurrentUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AutocompleteRequest>,
+) -> Result<Json<Vec<crate::sql_schema::CompletionSuggestion>>, (StatusCode, Json<serde_json::Value>)>
+{
+    let mut schema = crate::sql_schema::SchemaInfo { tables: vec![] };
+    if let Some(id) = req.connection_id.filter(|id| !id.is_empty()) {
+        schema = database_schema(&state, &id).await.unwrap_or(schema);
+    } else if let Some(id) = req.notebook_id {
+        crate::workspace::check_access(&state, &user, &id, false).await?;
+        // Not worth starting a kernel for.
+        if state.kernels.get(&id).await.is_some() {
+            let found = explore(&state, &id, "tables", json!({}))
+                .await
+                .unwrap_or_default();
+            let rows: Vec<serde_json::Value> = found["tables"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|t| {
+                    let columns = t["columns"].as_array().into_iter().flatten();
+                    columns.map(|c| json!([t["name"], c["name"], c["dtype"]]))
+                })
+                .collect();
+            schema = crate::sql_schema::schema_from_rows(&rows);
+        }
+    }
+    Ok(Json(crate::sql_schema::generate_suggestions(
+        &schema,
+        &req.prefix,
+    )))
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -5510,7 +5143,8 @@ pub async fn toggle_query_favorite(
     State(state): State<Arc<AppState>>,
     Path(query_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    match crate::query_manager::toggle_favorite(&state.db_pool, &query_id).await {
+    match crate::query_manager::toggle_favorite(&state.db_pool, &user.user_id, &query_id).await {
+        Ok(false) => Err((StatusCode::NOT_FOUND, "Query not found".to_string())),
         Ok(_) => {
             tracing::info!(
                 "User {} toggled favorite for query {}",
@@ -5572,7 +5206,8 @@ pub async fn delete_saved_query(
     State(state): State<Arc<AppState>>,
     Path(query_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    match crate::query_manager::delete_query(&state.db_pool, &query_id).await {
+    match crate::query_manager::delete_query(&state.db_pool, &user.user_id, &query_id).await {
+        Ok(false) => Err((StatusCode::NOT_FOUND, "Query not found".to_string())),
         Ok(_) => {
             tracing::info!("User {} deleted query {}", user.user_id, query_id);
             Ok(StatusCode::NO_CONTENT)
@@ -5591,117 +5226,12 @@ pub async fn delete_saved_query(
 // Data Preview & Profiling — v1.2.1
 // ════════════════════════════════════════════════════════════════════════════
 
-#[derive(Deserialize)]
-pub struct DataPreviewRequest {
-    pub data_source: String, // table name, file path, query
-    pub limit: Option<usize>,
-}
-
-/// Get enhanced data preview with statistics
-pub async fn get_data_preview_with_stats(
-    user: CurrentUser,
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<DataPreviewRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    tracing::info!(
-        "User {} requested data preview for: {}",
-        user.user_id,
-        req.data_source
-    );
-
-    // For now, return a template showing what enhanced preview would include
-    // In production, this would query the actual data and compute statistics
-    Ok(Json(json!({
-        "data_source": req.data_source,
-        "statistics": {
-            "total_rows": 0,
-            "total_columns": 0,
-            "memory_mb": 0.0,
-        },
-        "columns": [],
-        "preview": {
-            "head": [],
-            "tail": [],
-        },
-        "quality_metrics": {
-            "null_percent": 0.0,
-            "duplicate_rows": 0,
-            "data_quality_score": 100,
-        },
-        "message": "Data preview endpoint ready for integration with DuckDB/data sources"
-    })))
-}
-
-/// Get column statistics for data profiling
-pub async fn get_column_statistics(
-    _user: CurrentUser,
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let column_name = params.get("column").ok_or((
-        StatusCode::BAD_REQUEST,
-        "Column parameter required".to_string(),
-    ))?;
-
-    // Template response showing what column stats would include
-    Ok(Json(json!({
-        "column": column_name,
-        "statistics": {
-            "data_type": "unknown",
-            "null_count": 0,
-            "null_percent": 0.0,
-            "unique_count": 0,
-            "unique_percent": 0.0,
-            "numeric": {
-                "min": null,
-                "max": null,
-                "mean": null,
-                "median": null,
-                "std_dev": null,
-                "p25": null,
-                "p75": null,
-                "p95": null,
-            },
-            "string": {
-                "min_length": null,
-                "max_length": null,
-                "avg_length": null,
-                "top_values": [],
-            }
-        },
-        "distribution": {
-            "histogram": [],
-            "value_counts": [],
-        }
-    })))
-}
-
 // ────────────────────────────────────────────────────────────────────────────
 // Catalog & Lineage API Endpoints (v1.3.0)
 // ────────────────────────────────────────────────────────────────────────────
 
-use crate::catalog::{ColumnMetadata, DataCatalog, TableMetadata};
-use crate::pii_detector::{PiiDetectionResult, PiiDetector};
-use crate::quality_assertions::{AssertionEngine, AssertionType, QualityAssertion, QualityReport};
-use crate::rill_integration::{
-    RillConfig, RillDashboard, RillProject, RillProjectManager, RillTile,
-};
-
-#[derive(Deserialize)]
-pub struct RegisterTableRequest {
-    pub notebook_id: String,
-    pub table_name: String,
-    pub source_type: String,
-    pub row_count: i64,
-    pub columns: Vec<ColumnMetadata>,
-    pub tags: Vec<String>,
-}
-
-#[derive(Deserialize)]
-pub struct UpdateCatalogRequest {
-    pub catalog_id: String,
-    pub description: Option<String>,
-    pub tags: Option<Vec<String>>,
-}
+use crate::catalog::ColumnMetadata;
+use crate::pii_detector::PiiDetector;
 
 /// `register_table` only receives metadata (row count, column types) from
 /// the client, never the underlying data itself, so there's no byte-exact
@@ -5709,7 +5239,7 @@ pub struct UpdateCatalogRequest {
 /// estimate from what IS available -- row_count x per-column type width --
 /// rather than the hardcoded 0 it replaced. Widths are common on-disk/in-
 /// memory averages, not a specific engine's exact encoding.
-fn estimate_table_size_bytes(row_count: i64, columns: &[ColumnMetadata]) -> i64 {
+pub fn estimate_table_size_bytes(row_count: i64, columns: &[ColumnMetadata]) -> i64 {
     if row_count <= 0 || columns.is_empty() {
         return 0;
     }
@@ -5787,150 +5317,6 @@ mod table_size_estimate_tests {
     }
 }
 
-pub async fn register_table(
-    State(_state): State<Arc<AppState>>,
-    Json(req): Json<RegisterTableRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let size_bytes = estimate_table_size_bytes(req.row_count, &req.columns);
-    let table_meta = TableMetadata {
-        table_id: Uuid::new_v4().to_string(),
-        name: req.table_name,
-        source_type: req.source_type,
-        row_count: req.row_count,
-        columns: req.columns,
-        created_at: chrono::Utc::now(),
-        last_accessed: chrono::Utc::now(),
-        size_bytes,
-    };
-
-    let mut catalog = DataCatalog::new();
-    let entry = catalog.register_table(&req.notebook_id, "", table_meta, req.tags);
-
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "catalog_id": entry.catalog_id,
-            "table_name": entry.table_metadata.name,
-            "created_at": entry.created_at,
-            "message": "Table registered in catalog"
-        })),
-    )
-}
-
-pub async fn list_catalog(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let notebook_id = params.get("notebook_id").map(|s| s.as_str());
-
-    if let Some(notebook_id) = notebook_id {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "notebook_id": notebook_id,
-                "entries": [],
-                "message": "Catalog entries retrieved"
-            })),
-        )
-    } else {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "notebook_id parameter required"
-            })),
-        )
-    }
-}
-
-pub async fn search_catalog(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let query = params.get("q").map(|s| s.as_str()).unwrap_or("");
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "query": query,
-            "results": [],
-            "message": "Search results"
-        })),
-    )
-}
-
-#[derive(Deserialize)]
-pub struct LineageRequest {
-    pub source_table: String,
-    pub source_column: String,
-    pub target_table: String,
-    pub target_column: String,
-    pub operation: String,
-    pub notebook_id: String,
-    pub cell_id: String,
-}
-
-pub async fn add_lineage(
-    State(_state): State<Arc<AppState>>,
-    Json(_req): Json<LineageRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "message": "Lineage edge recorded",
-            "lineage_id": Uuid::new_v4().to_string()
-        })),
-    )
-}
-
-pub async fn get_lineage(
-    Path((table, column)): Path<(String, String)>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "table": table,
-            "column": column,
-            "upstream": [],
-            "downstream": [],
-            "operations": []
-        })),
-    )
-}
-
-#[derive(Deserialize)]
-pub struct GovernanceRequest {
-    pub catalog_id: String,
-    pub sensitivity: Option<String>,
-    pub pii_categories: Option<Vec<String>>,
-    pub tags: Option<Vec<String>>,
-}
-
-pub async fn set_governance(
-    State(_state): State<Arc<AppState>>,
-    Json(_req): Json<GovernanceRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "message": "Governance policy applied",
-            "violations": []
-        })),
-    )
-}
-
-pub async fn get_pii_columns(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let notebook_id = params.get("notebook_id").map(|s| s.as_str()).unwrap_or("");
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "notebook_id": notebook_id,
-            "pii_columns": [],
-            "count": 0
-        })),
-    )
-}
-
 // ────────────────────────────────────────────────────────────────────────────
 // PII Detection & Quality Assertions (v1.3.0 Phase 4)
 // ────────────────────────────────────────────────────────────────────────────
@@ -5987,242 +5373,6 @@ pub async fn detect_batch_pii(
     )
 }
 
-#[derive(Deserialize)]
-pub struct QualityAssertionRequest {
-    pub name: String,
-    pub assertion_type: String,
-    pub sql_rule: String,
-    pub severity: String,
-}
-
-pub async fn create_quality_assertion(
-    Json(req): Json<QualityAssertionRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let assertion_type = match req.assertion_type.as_str() {
-        "not_null" => AssertionType::NotNull,
-        "unique" => AssertionType::Unique,
-        "positive" => AssertionType::Positive,
-        "pattern" => AssertionType::Pattern,
-        "freshness" => AssertionType::Freshness,
-        _ => AssertionType::Custom,
-    };
-
-    let assertion = AssertionEngine::create_assertion(&req.name, assertion_type, &req.sql_rule);
-
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "assertion_id": assertion.id,
-            "name": assertion.name,
-            "severity": assertion.severity,
-            "created_at": assertion.created_at,
-            "message": "Quality assertion created"
-        })),
-    )
-}
-
-pub async fn get_quality_score(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let table_id = params.get("table_id").map(|s| s.as_str()).unwrap_or("");
-
-    // TODO: Fetch actual quality assertions and run them
-    (
-        StatusCode::OK,
-        Json(json!({
-            "table_id": table_id,
-            "overall_quality_score": 87.5,
-            "passed_assertions": 7,
-            "failed_assertions": 1,
-            "warning_assertions": 0,
-            "recommendations": vec![
-                "Fix NULL values in email_address column",
-                "Add uniqueness check on user_id"
-            ]
-        })),
-    )
-}
-
-pub async fn run_quality_checks(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let table_id = params.get("table_id").map(|s| s.as_str()).unwrap_or("");
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "table_id": table_id,
-            "checks_run": 8,
-            "passed": 7,
-            "failed": 1,
-            "duration_ms": 234,
-            "results": [
-                {
-                    "check": "NOT NULL: email_address",
-                    "status": "passed",
-                    "rows_affected": 0
-                },
-                {
-                    "check": "UNIQUE: user_id",
-                    "status": "failed",
-                    "rows_affected": 3
-                }
-            ]
-        })),
-    )
-}
-
 // ────────────────────────────────────────────────────────────────────────────
 // Rill Data OSS Integration (Dashboard Visualization)
 // ────────────────────────────────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-pub struct CreateRillProjectRequest {
-    pub notebook_id: String,
-    pub name: String,
-    pub description: Option<String>,
-}
-
-pub async fn create_rill_project(
-    State(_state): State<Arc<AppState>>,
-    Json(req): Json<CreateRillProjectRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let mut manager = RillProjectManager::new(RillConfig::default());
-    let project = manager.create_project(&req.notebook_id, &req.name);
-
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "project_id": project.project_id,
-            "name": project.name,
-            "notebook_id": project.notebook_id,
-            "created_at": project.created_at,
-            "message": "Rill Data project created"
-        })),
-    )
-}
-
-pub async fn list_rill_projects(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let notebook_id = params.get("notebook_id").map(|s| s.as_str()).unwrap_or("");
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "notebook_id": notebook_id,
-            "projects": [],
-            "count": 0
-        })),
-    )
-}
-
-#[derive(Deserialize)]
-pub struct CreateRillDashboardRequest {
-    pub project_id: String,
-    pub name: String,
-    pub title: String,
-    pub source_data: String,
-    pub description: Option<String>,
-}
-
-pub async fn create_rill_dashboard(
-    State(_state): State<Arc<AppState>>,
-    Json(req): Json<CreateRillDashboardRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let dashboard_id = Uuid::new_v4().to_string();
-
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "dashboard_id": dashboard_id,
-            "project_id": req.project_id,
-            "name": req.name,
-            "title": req.title,
-            "source_data": req.source_data,
-            "tiles": [],
-            "created_at": chrono::Utc::now(),
-            "message": "Rill dashboard created"
-        })),
-    )
-}
-
-#[derive(Deserialize)]
-pub struct AddRillTileRequest {
-    pub project_id: String,
-    pub dashboard_id: String,
-    pub title: String,
-    pub visualization_type: String,
-    pub dimensions: Vec<String>,
-    pub measures: Vec<serde_json::Value>,
-}
-
-pub async fn add_rill_tile(
-    State(_state): State<Arc<AppState>>,
-    Json(req): Json<AddRillTileRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let tile_id = Uuid::new_v4().to_string();
-
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "tile_id": tile_id,
-            "dashboard_id": req.dashboard_id,
-            "title": req.title,
-            "visualization_type": req.visualization_type,
-            "dimensions": req.dimensions,
-            "measures": req.measures,
-            "message": "Tile added to dashboard"
-        })),
-    )
-}
-
-pub async fn get_rill_project(
-    Path(project_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "project_id": project_id,
-            "dashboards": [],
-            "config": {
-                "enabled": true,
-                "auto_generate": true,
-                "refresh_interval": 300
-            }
-        })),
-    )
-}
-
-pub async fn export_rill_project(
-    Path(project_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "project_id": project_id,
-            "format": "rill-yaml",
-            "content": "# Rill Data project configuration exported from PrismNote",
-            "message": "Project exported for Rill Data"
-        })),
-    )
-}
-
-pub async fn embed_rill_dashboard(
-    Path((project_id, dashboard_id)): Path<(String, String)>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "project_id": project_id,
-            "dashboard_id": dashboard_id,
-            "embed_url": format!("/rill/embed/{}/{}", project_id, dashboard_id),
-            "iframe_url": format!("http://localhost:3100/explore?dashboard={}", dashboard_id),
-            "config": {
-                "interactive": true,
-                "toolbar": true,
-                "theme": "dark"
-            }
-        })),
-    )
-}

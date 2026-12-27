@@ -352,6 +352,7 @@ def _user_traceback(error):
 def _run(src):
     global _running
     outputs, last, val, error = [], None, None, None
+    _ns.pop("__prism_explore_cache__", None)  # the cell can change what they read
     pr = _ns.get("prism")
     if pr is not None:
         pr._widgets = []  # collect widgets declared during this run
@@ -556,14 +557,118 @@ def _duckdb_to_df(sql):
     con = _ns.get("__prism_duck__")
     if con is None:
         con = _ddb.connect(database=":memory:")
-        # best-effort: enable open table formats if the extensions are present
-        for ext in ("httpfs", "iceberg", "delta"):
+        _ns["__prism_duck__"] = con
+    # Fetched from the internet the first time, so only for a query that needs it.
+    loaded = _ns.setdefault("__prism_duck_extensions__", set())
+    text = sql.lower()
+    for ext, sign in (("httpfs", "://"), ("iceberg", "iceberg_scan"), ("delta", "delta_scan")):
+        if sign in text and ext not in loaded:
+            loaded.add(ext)
             try:
                 con.execute(f"INSTALL {ext}; LOAD {ext};")
             except Exception:
                 pass
-        _ns["__prism_duck__"] = con
+    # The notebook's DataFrames are tables here, under their own names.
+    for name in _ns.pop("__prism_duck_tables__", []):
+        con.unregister(name)
+    tables = _dataframes()
+    names = _ns["__prism_duck_tables__"] = []
+    for name, frame in tables.items():
+        try:
+            con.register(name, frame)
+            names.append(name)
+        except Exception:
+            pass  # a frame DuckDB cannot read; a query that needs it says so
     return con.execute(sql).fetch_df()
+
+
+def _dataframes():
+    """The notebook's own DataFrames by name."""
+    import pandas as _pd
+    return {name: v for name, v in list(_ns.items())
+            if isinstance(v, _pd.DataFrame) and not name.startswith("_")}
+
+
+def _tables():
+    """Each DataFrame's columns, with a few values to recognise what they hold."""
+    out = []
+    for name, df in _dataframes().items():
+        columns = []
+        for i, c in enumerate(df.columns):
+            s = df.iloc[:, i]
+            columns.append({
+                "name": str(c), "dtype": str(s.dtype), "nulls": int(s.isna().sum()),
+                "samples": [str(v) for v in s.dropna().head(50)],
+            })
+        out.append({"name": name, "rows": int(len(df)), "columns": columns,
+                    "mem_bytes": int(df.memory_usage(deep=True).sum())})
+    return {"tables": out}
+
+
+_READERS = ("read_csv", "read_parquet", "read_json", "read_excel", "read_table", "read_feather")
+
+
+def _column_lineage(cells):
+    """Which column came from which, from the assignments in the notebook's
+    code. Only DataFrames that exist now are followed, and only what can be read
+    from the code: a column that keeps its name, and `t["c"] = ...`."""
+    frames = {name: [str(c) for c in df.columns] for name, df in _dataframes().items()}
+    edges, seen = [], set()
+
+    def add(source, target, operation, cell):
+        key = (source, target, operation)
+        if source != target and key not in seen:
+            seen.add(key)
+            edges.append({
+                "source": {"table_id": source[0], "column_name": source[1]},
+                "target": {"table_id": target[0], "column_name": target[1]},
+                "operation": operation, "cell_id": cell,
+            })
+
+    def column(node):
+        """(table, column) for `t["c"]` or `t.c`."""
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            key = node.slice
+            if isinstance(key, ast.Constant) and isinstance(key.value, str) and node.value.id in frames:
+                return node.value.id, key.value
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.attr in frames.get(node.value.id, ()):
+                return node.value.id, node.attr
+        return None
+
+    for cell in cells:
+        source = cell.get("source") or ""
+        if isinstance(source, list):
+            source = "".join(source)
+        try:
+            tree = _parse(source)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign):
+                continue
+            operation = " ".join(ast.unparse(node).split())[:200]
+            used = list(ast.walk(node.value))
+            for target in node.targets:
+                into = column(target)
+                if into:
+                    for part in used:
+                        origin = column(part)
+                        if origin:
+                            add(origin, into, operation, cell.get("id"))
+                if not (isinstance(target, ast.Name) and target.id in frames):
+                    continue
+                tables = {n.id for n in used if isinstance(n, ast.Name) and n.id in frames}
+                for table in sorted(tables - {target.id}):
+                    for name in frames[target.id]:
+                        if name in frames[table]:
+                            add((table, name), (target.id, name), operation, cell.get("id"))
+                for call in used:
+                    reads = isinstance(call, ast.Call) and getattr(call.func, "attr", "") in _READERS
+                    if reads and call.args and isinstance(call.args[0], ast.Constant):
+                        for name in frames[target.id]:
+                            add((str(call.args[0].value), name), (target.id, name), operation, cell.get("id"))
+    return {"tables": [{"name": n, "columns": c} for n, c in frames.items()], "edges": edges}
 
 
 def _read_file_sql(path):
@@ -662,6 +767,10 @@ def _explore(req):
     variable, a DuckDB-readable file, or a DuckDB query; never executes
     arbitrary user code."""
     op = req.get("op")
+    if op == "tables":
+        return _tables()
+    if op == "column_lineage":
+        return _column_lineage(req.get("cells") or [])
     if op == "lineage":
         src = req.get("source")
         info = {}
