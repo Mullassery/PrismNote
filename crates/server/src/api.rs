@@ -1152,8 +1152,76 @@ pub async fn git_init(Json(req): Json<GitOpReq>) -> (StatusCode, Json<serde_json
 }
 
 pub async fn git_clone(Json(req): Json<GitCloneReq>) -> (StatusCode, Json<serde_json::Value>) {
-    let (ok, out) = git(None, &["clone", &req.url, &req.dir]).await;
+    if !clone_url_allowed(&req.url) {
+        return git_json(
+            false,
+            "only https://, ssh:// or user@host:path repository URLs can be cloned".to_string(),
+        );
+    }
+    // `--` so a URL or folder starting with `-` is never read as an option
+    // (such as --upload-pack=<command>).
+    let (ok, out) = git(None, &["clone", "--", &req.url, &req.dir]).await;
     git_json(ok, out)
+}
+
+/// A remote repository URL: `https://`, `ssh://`, or scp-like
+/// `user@host:path`. Local paths, `file://`, `ext::` and other transports,
+/// and anything starting with `-`, are refused.
+fn clone_url_allowed(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if url.starts_with('-') || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if lower.starts_with("https://") || lower.starts_with("ssh://") {
+        return true;
+    }
+    // scp-like: user@host:path, with no scheme.
+    match url.split_once(':') {
+        Some((user_host, path)) if !url.contains("://") && !path.is_empty() => {
+            match user_host.split_once('@') {
+                Some((user, host)) => {
+                    !user.is_empty()
+                        && !host.is_empty()
+                        && user_host
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "._-@".contains(c))
+                }
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod clone_url_tests {
+    use super::clone_url_allowed;
+
+    #[test]
+    fn only_remote_repository_urls_can_be_cloned() {
+        for ok in [
+            "https://github.com/o/r.git",
+            "HTTPS://github.com/o/r",
+            "ssh://git@github.com/o/r.git",
+            "git@github.com:o/r.git",
+        ] {
+            assert!(clone_url_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "--upload-pack=touch /tmp/pwned",
+            "-u",
+            "file:///etc",
+            "/home/me/private-repo",
+            "ext::sh -c touch% /tmp/pwned",
+            "http://example.com/r.git",
+            "git://example.com/r.git",
+            "host:path",
+            "a b@host:path",
+            "",
+        ] {
+            assert!(!clone_url_allowed(bad), "{bad}");
+        }
+    }
 }
 
 pub async fn git_commit(Json(req): Json<GitOpReq>) -> (StatusCode, Json<serde_json::Value>) {

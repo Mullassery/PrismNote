@@ -18,7 +18,12 @@ fn origin_is_local(origin: &str) -> bool {
         Some((scheme, rest)) if scheme == "http" || scheme == "https" => rest,
         _ => return false,
     };
-    let host_port = rest.split('/').next().unwrap_or("");
+    authority_is_local(rest.split('/').next().unwrap_or(""))
+}
+
+/// True when a `host[:port]` authority (an Origin's, or a Host header) names
+/// this machine: `localhost`, `127.0.0.1` or `[::1]`, on any port.
+fn authority_is_local(host_port: &str) -> bool {
     let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
         match after_bracket.split_once(']') {
             Some((addr, _)) => addr,
@@ -27,7 +32,7 @@ fn origin_is_local(origin: &str) -> bool {
     } else {
         host_port.split(':').next().unwrap_or("")
     };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1")
 }
 
 /// Configure CORS for PrismNote.
@@ -67,6 +72,16 @@ pub fn cors_layer() -> CorsLayer {
 /// command execution even before the handler runs. Non-browser clients (CLI,
 /// tests) send no `Origin` and are unaffected.
 pub async fn origin_guard(req: Request<Body>, next: Next) -> Response {
+    // DNS rebinding: a website can point its own name at 127.0.0.1, and
+    // then its GET requests (which carry no Origin) reach this server as
+    // same-origin, so it could read files through /api/fs/read. The browser
+    // still sends the website's name as Host, so refuse any Host that is
+    // not this machine, on every method.
+    if let Some(host) = req.headers().get(header::HOST) {
+        if !host.to_str().is_ok_and(authority_is_local) {
+            return (StatusCode::FORBIDDEN, "Unknown Host header").into_response();
+        }
+    }
     let method = req.method().clone();
     let state_changing = matches!(
         method,
@@ -160,6 +175,59 @@ mod tests {
         assert!(!origin_is_local("null"));
         assert!(!origin_is_local("file://"));
         assert!(!origin_is_local("http://192.168.1.10:8000"));
+    }
+
+    #[test]
+    fn only_local_host_headers_are_local() {
+        for ok in [
+            "localhost:8000",
+            "LOCALHOST",
+            "127.0.0.1:5173",
+            "[::1]:8000",
+        ] {
+            assert!(authority_is_local(ok), "{ok}");
+        }
+        for bad in [
+            "evil.example.com",
+            "127.0.0.1.evil.com",
+            "localhost.evil.com:80",
+            "[::1",
+            "",
+        ] {
+            assert!(!authority_is_local(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rebound_host_cannot_read_through_get_routes() {
+        use axum::{routing::get, Router};
+        use tower::Service;
+
+        let app = Router::new()
+            .route("/api/fs/read", get(|| async { "secret" }))
+            .layer(axum::middleware::from_fn(origin_guard));
+        let call = |host: &'static str| {
+            let mut app = app.clone();
+            async move {
+                // Router is always ready, so `call` needs no poll_ready.
+                app.call(
+                    Request::builder()
+                        .uri("/api/fs/read?path=/etc/passwd")
+                        .header(header::HOST, host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        assert_eq!(
+            call("rebind.attacker.example:8000").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(call("127.0.0.1:8000").await, StatusCode::OK);
+        assert_eq!(call("localhost:5173").await, StatusCode::OK);
     }
 
     #[test]
