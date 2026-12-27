@@ -122,23 +122,33 @@ pub async fn kernel_interrupt(
     let Some(handle) = state.kernels.get(&notebook_id).await else {
         return StatusCode::SERVICE_UNAVAILABLE;
     };
+    // Windows has no SIGINT for a single process, so there stopping a cell
+    // means ending the kernel; it restarts by itself with the next cell.
+    if signal_kernel(&handle, cfg!(windows)).await {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+/// Interrupt the interpreter, or end it. Does not take the kernel lock, which
+/// a running cell holds.
+async fn signal_kernel(handle: &crate::kernel::KernelHandle, end: bool) -> bool {
     let pid = handle.pid.load(std::sync::atomic::Ordering::SeqCst);
     if pid <= 0 {
-        return StatusCode::SERVICE_UNAVAILABLE;
+        return false;
     }
-    #[cfg(unix)]
-    {
-        let _ = tokio::process::Command::new("kill")
-            .arg("-INT")
-            .arg(pid.to_string())
-            .status()
-            .await;
-        StatusCode::OK
-    }
-    #[cfg(not(unix))]
-    {
-        StatusCode::NOT_IMPLEMENTED
-    }
+    let mut command = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("taskkill");
+        c.args(["/F", "/T", "/PID"]);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("kill");
+        c.arg(if end { "-KILL" } else { "-INT" });
+        c
+    };
+    let status = command.arg(pid.to_string()).status().await;
+    status.is_ok_and(|s| s.success())
 }
 
 /// Restart this notebook's kernel, clearing all its variables/imports.
@@ -146,9 +156,14 @@ pub async fn kernel_restart(
     State(state): State<Arc<AppState>>,
     Path(notebook_id): Path<String>,
 ) -> StatusCode {
+    // Nothing has run yet, so there is nothing to clear.
     let Some(handle) = state.kernels.get(&notebook_id).await else {
-        return StatusCode::SERVICE_UNAVAILABLE;
+        return StatusCode::OK;
     };
+    // A running cell holds the lock for as long as it runs: end it first.
+    if handle.manager.try_lock().is_err() {
+        signal_kernel(&handle, true).await;
+    }
     let mut kernel = handle.manager.lock().await;
     match kernel.restart() {
         Ok(()) => StatusCode::OK,
@@ -156,65 +171,92 @@ pub async fn kernel_restart(
     }
 }
 
-/// Per-cell interpreter selected by a leading magic line.
-enum Magic {
-    Python,
-    Sql,
-    Shell,
-    Markdown,
-}
+/// The Python that runs a cell in the kernel. `language` is the one picked for
+/// the cell; a magic on the first line (`%sql`, `%%sh`, `%md`, ...) overrides
+/// it. A SQL cell queries `connection`, the id of a saved database, or else the
+/// notebook's DataFrames. Fails with the message to show if a query is refused.
+fn cell_program(
+    code: &str,
+    language: Option<&str>,
+    connection: Option<&str>,
+) -> Result<String, String> {
+    // JSON string syntax is also valid Python string syntax.
+    let quoted = |text: &str| json!(text).to_string();
+    let source = code.trim_start();
+    let (first, rest) = source.split_once('\n').unwrap_or((source, ""));
+    let (magic, argument) = first
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((first.trim(), ""));
+    // `%sql SELECT 1` puts the body on the magic line itself.
+    let body = format!("{}\n{rest}", argument.trim());
+    let body = body.trim();
 
-/// Inspect the first line for a `%magic` (or `--sql` / `!`) and return the
-/// interpreter plus the body to run (with the magic line stripped).
-fn parse_magic(code: &str) -> (Magic, String) {
-    let trimmed = code.trim_start();
-    let first_line = trimmed.lines().next().unwrap_or("").trim();
-    let rest = || trimmed.splitn(2, '\n').nth(1).unwrap_or("").to_string();
-
-    if first_line.eq_ignore_ascii_case("%sql") {
-        (Magic::Sql, rest())
-    } else if trimmed.starts_with("--sql") {
-        (Magic::Sql, trimmed.to_string()) // --sql is a valid SQL comment; keep it
-    } else if first_line.eq_ignore_ascii_case("%sh") || first_line.eq_ignore_ascii_case("%bash") {
-        (Magic::Shell, rest())
-    } else if let Some(cmd) = first_line.strip_prefix('!') {
-        // `!cmd` shell escape (single line)
-        (Magic::Shell, cmd.to_string())
-    } else if first_line.eq_ignore_ascii_case("%md") || first_line.eq_ignore_ascii_case("%markdown")
-    {
-        (Magic::Markdown, rest())
-    } else if first_line.eq_ignore_ascii_case("%python") || first_line.eq_ignore_ascii_case("%py") {
-        (Magic::Python, rest())
-    } else {
-        (Magic::Python, code.to_string())
-    }
-}
-
-/// Run a shell command and return its combined output as a stream object.
-async fn run_shell_cell(cmd: &str) -> anyhow::Result<Vec<serde_json::Value>> {
-    let out = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .output()
-        .await?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&err);
-    }
-    let name = if out.status.success() {
-        "stdout"
-    } else {
-        "stderr"
+    let magic = magic
+        .strip_prefix("%%")
+        .or_else(|| magic.strip_prefix('%'))
+        .map(str::to_lowercase);
+    let (language, body) = match magic.as_deref() {
+        Some("sql") => ("sql", body),
+        Some("sh" | "bash" | "shell") => ("sh", body),
+        Some("md" | "markdown") => ("markdown", body),
+        Some("py" | "python") => ("python", body),
+        Some("js") => ("javascript", body),
+        Some(
+            name @ ("javascript" | "typescript" | "ruby" | "r" | "julia" | "scala" | "go" | "zig"
+            | "mojo" | "rust" | "cpp" | "cuda"),
+        ) => (name, body),
+        _ if source.starts_with("--sql") => ("sql", source),
+        _ => (language.unwrap_or("python"), code),
     };
-    Ok(vec![serde_json::json!({
-        "output_type": "stream",
-        "name": name,
-        "text": [text],
-    })])
+    Ok(match language {
+        "python" => body.to_string(),
+        "sql" => {
+            if let Some(id) = connection.filter(|id| !id.is_empty()) {
+                let saved = load_databases().into_iter().find(|d| d.id == id);
+                let connection = saved.ok_or("its database connection no longer exists")?;
+                return db_query_py(&connection, body);
+            }
+            crate::query_validator::QueryValidator::validate(body).map_err(|e| e.to_string())?;
+            // DuckDB runs inside the kernel, so a query can name DataFrames
+            // from other cells. Statements without a result return None.
+            format!(
+                "try:\n    import duckdb as __prism_ddb__\nexcept ImportError:\n    raise ImportError('SQL on DataFrames needs DuckDB: pip install duckdb') from None\n__prism_result__ = __prism_ddb__.sql({})\n__prism_result__.df() if __prism_result__ is not None else None",
+                quoted(body)
+            )
+        }
+        "sh" => format!("__prism_shell__({}, check=True)", quoted(body)),
+        "markdown" => format!("__prism_markdown__({})", quoted(body)),
+        "raw" => String::new(),
+        other => format!("__prism_language__({}, {})", quoted(other), quoted(body)),
+    })
+}
+
+/// Run one cell, whatever its language, and return its Jupyter-style outputs.
+/// Failures of the cell itself are among the outputs.
+async fn run_cell(
+    kernel: &mut crate::kernel::KernelManager,
+    cell: &crate::jobs::JobCell,
+    stream: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Vec<serde_json::Value> {
+    let error = |name: &str, message: String| {
+        vec![json!({
+            "output_type": "error", "ename": name, "evalue": message,
+            "traceback": [message], "text": [message],
+        })]
+    };
+    let program = match cell_program(
+        &cell.source,
+        cell.language.as_deref(),
+        cell.sql_connection.as_deref(),
+    ) {
+        Ok(program) => program,
+        Err(e) => return error("QueryRefused", format!("This query was not run: {e}")),
+    };
+    match kernel.execute_streaming(&program, stream).await {
+        Ok((_, outputs)) => outputs,
+        Err(e) => error("KernelError", e.to_string()),
+    }
 }
 
 /// Convert a kernel JSON output object (Jupyter-style) into our `Output` model,
@@ -356,84 +398,40 @@ pub async fn execute_cell(
             )
         }
     };
-    let mut kernel = handle.manager.lock().await;
-    let k = &mut *kernel;
-    {
-        // Route the cell by its leading magic (Zeppelin-style interpreters).
-        let (magic, body) = parse_magic(&code);
-
-        // Live-output streaming: forward stdout chunks to WS clients tagged
-        // with this cell id. Additive — the response below is authoritative.
-        let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        {
-            let btx = state.stream_tx.clone();
-            let cid = req.cell_id.clone();
-            tokio::spawn(async move {
-                while let Some(chunk) = srx.recv().await {
-                    let _ = btx.send(json!({ "cell_id": cid, "text": chunk }).to_string());
-                }
-            });
+    // Live output goes to WebSocket clients tagged with this cell's id. It is
+    // extra: the response below has everything.
+    let (stream, mut chunks) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (live, cell_id) = (state.stream_tx.clone(), req.cell_id.clone());
+    tokio::spawn(async move {
+        while let Some(chunk) = chunks.recv().await {
+            let _ = live.send(json!({ "cell_id": cell_id, "text": chunk }).to_string());
         }
+    });
 
-        let result = match magic {
-            Magic::Sql => {
-                // SECURITY: Validate SQL query before execution to prevent injection
-                if let Err(e) = crate::query_validator::QueryValidator::validate(&body) {
-                    let error_msg = format!("SQL query validation failed: {}", e);
-                    Ok(vec![serde_json::json!({
-                        "output_type": "error",
-                        "ename": "ValidationError",
-                        "evalue": error_msg,
-                        "traceback": []
-                    })])
-                } else {
-                    // Run SQL in-process via DuckDB inside the shared Python kernel.
-                    // DuckDB can query pandas DataFrames defined in other cells by
-                    // name, so `%sql SELECT * FROM my_df` just works. Result is a
-                    // DataFrame -> renders as an HTML table (chartable downstream).
-                    let q = serde_json::to_string(&body).unwrap_or_else(|_| "\"\"".to_string());
-                    let py = format!(
-                            "try:\n    import duckdb as _ddb\nexcept ImportError:\n    raise ImportError('%sql needs DuckDB — install it: pip install duckdb')\n_ddb.sql({}).df()",
-                            q
-                        );
-                    match k.execute(&py).await {
-                        Ok((_s, o)) => Ok(o),
-                        Err(e) => Err(e),
-                    }
-                }
-            }
-            Magic::Shell => run_shell_cell(&body).await,
-            Magic::Markdown => Ok(vec![serde_json::json!({
-                "output_type": "display_data",
-                "data": {"text/markdown": body},
-                "metadata": {},
-            })]),
-            Magic::Python => match k.execute_streaming(&body, Some(stx)).await {
-                Ok((_stdout, outputs)) => Ok(outputs),
-                Err(e) => Err(e),
-            },
+    // In a task of its own, so that a page reload does not abandon the cell
+    // halfway through its exchange with the kernel.
+    let run = tokio::spawn(async move {
+        let mut kernel = handle.manager.lock().await;
+        let cell = crate::jobs::JobCell {
+            source: code,
+            language: req.language,
+            sql_connection: req.sql_connection,
         };
-
-        match result {
-            Ok(outputs) => {
-                let response = ExecuteCellResponse {
-                    execution_count: k.execution_count(),
-                    outputs: outputs.into_iter().map(value_to_output).collect(),
-                };
-                (StatusCode::OK, Json(response))
-            }
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                Json(ExecuteCellResponse {
-                    execution_count: 1,
-                    outputs: vec![Output {
-                        output_type: "error".to_string(),
-                        text: Some(vec![e.to_string()]),
-                        ..Default::default()
-                    }],
-                }),
-            ),
+        let outputs = run_cell(&mut kernel, &cell, Some(stream)).await;
+        ExecuteCellResponse {
+            execution_count: kernel.execution_count(),
+            outputs: outputs.into_iter().map(value_to_output).collect(),
         }
+    });
+    match run.await {
+        Ok(response) => (StatusCode::OK, Json(response)),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ExecuteCellResponse {
+                execution_count: 0,
+                outputs: vec![],
+            }),
+        ),
     }
 }
 
@@ -965,6 +963,37 @@ pub async fn fs_copy(Json(req): Json<FsMoveReq>) -> (StatusCode, Json<serde_json
 }
 
 #[cfg(test)]
+mod cell_tests {
+    use super::*;
+
+    #[test]
+    fn magics_and_languages_pick_the_program() {
+        let program = |code, language| cell_program(code, language, None).unwrap();
+        assert_eq!(program("x = 1", None), "x = 1");
+        assert_eq!(program("%python\nx = 1", Some("r")), "x = 1");
+        for sql in ["%sql SELECT 1", "%%sql\nSELECT 1", "%SQL\nSELECT 1"] {
+            assert!(program(sql, None).contains(r#".sql("SELECT 1")"#), "{sql}");
+        }
+        assert!(program("%sh\nls", None).starts_with(r#"__prism_shell__("ls""#));
+        assert!(program("a", Some("go")).starts_with(r#"__prism_language__("go", "a""#));
+        assert!(cell_program("%sql GRANT ALL ON t TO x", None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn failures_are_reported_as_errors() {
+        let mut k = crate::kernel::KernelManager::new().unwrap();
+        for code in ["%sh exit 3", "%sql GRANT ALL ON t TO x", "1/0"] {
+            let outputs = run_cell(&mut k, &code.to_string().into(), None).await;
+            let last = outputs.last().unwrap();
+            assert_eq!(last["output_type"], "error", "{code}");
+            assert_ne!(last["evalue"], "", "{code}");
+        }
+        let outputs = run_cell(&mut k, &"!echo hi".to_string().into(), None).await;
+        assert_eq!(outputs[0]["text"], json!(["hi\n"]));
+    }
+}
+
+#[cfg(test)]
 mod fs_tests {
     use super::*;
     use std::fs::{read_to_string, write};
@@ -1342,12 +1371,12 @@ pub async fn git_pull(Json(req): Json<GitOpReq>) -> (StatusCode, Json<serde_json
 }
 
 // ── Jobs: run a whole notebook as a unit, optionally on a schedule ───────────
-use crate::jobs::{Job, JobRun, Schedule};
+use crate::jobs::{Job, JobCell, JobRun, Schedule};
 
 #[derive(Deserialize)]
 pub struct CreateJobRequest {
     pub name: String,
-    pub cells: Vec<String>,
+    pub cells: Vec<JobCell>,
     #[serde(default)]
     pub schedule: Option<Schedule>,
 }
@@ -1356,7 +1385,7 @@ pub struct CreateJobRequest {
 /// by job id, isolated from every notebook's kernel and every other job's),
 /// returning a run summary. Each cell that emits an `error` output counts
 /// as failed.
-async fn execute_job_cells(state: &Arc<AppState>, job_id: &str, cells: &[String]) -> JobRun {
+async fn execute_job_cells(state: &Arc<AppState>, job_id: &str, cells: &[JobCell]) -> JobRun {
     let started = chrono::Local::now().to_rfc3339();
     let mut ok = 0usize;
     let mut failed = 0usize;
@@ -1366,27 +1395,24 @@ async fn execute_job_cells(state: &Arc<AppState>, job_id: &str, cells: &[String]
     match state.kernels.get_or_spawn(&kernel_key).await {
         Ok(handle) => {
             let mut k = handle.manager.lock().await;
-            for (i, code) in cells.iter().enumerate() {
-                if code.trim().is_empty() {
+            for (i, cell) in cells.iter().enumerate() {
+                if cell.source.trim().is_empty() {
                     continue;
                 }
-                match k.execute(code).await {
-                    Ok((_s, outputs)) => {
-                        let has_err = outputs.iter().any(|o| {
-                            o.get("output_type").and_then(|v| v.as_str()) == Some("error")
-                        });
-                        if has_err {
-                            failed += 1;
-                            log.push_str(&format!("cell {} ❌ error\n", i + 1));
-                        } else {
-                            ok += 1;
-                            log.push_str(&format!("cell {} ✓\n", i + 1));
-                        }
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        log.push_str(&format!("cell {} ❌ {}\n", i + 1, e));
-                    }
+                let outputs = run_cell(&mut k, cell, None).await;
+                let error = outputs.iter().find(|o| o["output_type"] == "error");
+                if let Some(e) = error {
+                    failed += 1;
+                    let (name, text) = (e["ename"].as_str(), e["evalue"].as_str());
+                    log.push_str(&format!(
+                        "cell {} ❌ {}: {}\n",
+                        i + 1,
+                        name.unwrap_or("error"),
+                        text.unwrap_or_default()
+                    ));
+                } else {
+                    ok += 1;
+                    log.push_str(&format!("cell {} ✓\n", i + 1));
                 }
             }
         }
@@ -1657,6 +1683,14 @@ with DAG(
     )
 }
 
+/// The kernel, unless a cell keeps it busy for more than a moment.
+async fn lock_idle(
+    handle: &crate::kernel::KernelHandle,
+) -> Option<tokio::sync::MutexGuard<'_, crate::kernel::KernelManager>> {
+    let wait = std::time::Duration::from_secs(2);
+    tokio::time::timeout(wait, handle.manager.lock()).await.ok()
+}
+
 // ── Variable explorer ────────────────────────────────────────────────────────
 pub async fn kernel_variables(
     State(state): State<Arc<AppState>>,
@@ -1668,7 +1702,12 @@ pub async fn kernel_variables(
             Json(json!({ "variables": [] })),
         );
     };
-    let mut kernel = handle.manager.lock().await;
+    let Some(mut kernel) = lock_idle(&handle).await else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "The kernel is busy running a cell", "variables": [] })),
+        );
+    };
     match kernel.inspect().await {
         Ok(v) => (StatusCode::OK, Json(json!({ "variables": v }))),
         Err(e) => (
@@ -1749,7 +1788,11 @@ pub async fn format_code(
         ),
         None => (
             StatusCode::OK,
-            Json(json!({ "code": code, "changed": false })),
+            Json(json!({
+                "code": code,
+                "changed": false,
+                "error": "Not formatted. The code may have a syntax error, or no formatter is installed (pip install black).",
+            })),
         ),
     }
 }
@@ -1767,7 +1810,7 @@ async fn run_formatter(code: &str) -> Option<String> {
 
 async fn pipe_python(args: &[&str], code: &str) -> Option<String> {
     use tokio::io::AsyncWriteExt;
-    let mut child = tokio::process::Command::new("python")
+    let mut child = tokio::process::Command::new(crate::kernel::python_binary())
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1807,22 +1850,33 @@ async fn explore_dispatch(
         .as_object_mut()
         .and_then(|map| map.remove("notebook_id"))
         .and_then(|v| v.as_str().map(str::to_string));
-    let Some(notebook_id) = notebook_id else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "missing notebook_id" })),
-        );
+    // A file or a query can be explored without a notebook; a variable cannot.
+    let standalone = matches!(req["source"]["kind"].as_str(), Some("file" | "sql"));
+    let notebook_id = match notebook_id {
+        Some(id) => id,
+        None if standalone => crate::kernel::KernelRegistry::SYSTEM_KEY.to_string(),
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "missing notebook_id" })),
+            )
+        }
     };
     if let Some(map) = req.as_object_mut() {
         map.insert("op".to_string(), json!(op));
     }
-    let Some(handle) = state.kernels.get(&notebook_id).await else {
+    let Ok(handle) = state.kernels.get_or_spawn(&notebook_id).await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "kernel unavailable" })),
+            Json(json!({ "error": "Python was not found on this computer" })),
         );
     };
-    let mut kernel = handle.manager.lock().await;
+    let Some(mut kernel) = lock_idle(&handle).await else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "The kernel is busy running a cell" })),
+        );
+    };
     match kernel.explore(req).await {
         Ok(v) => {
             if v.get("error").is_some() {
@@ -2028,7 +2082,8 @@ async fn query_via_kernel(
             return Ok((columns, rows));
         }
     }
-    Err("query did not return a table".to_string())
+    // An INSERT or CREATE has no table to show.
+    Ok((vec![], vec![]))
 }
 
 fn js(s: &str) -> String {
@@ -2040,22 +2095,24 @@ fn db_query_py(conn: &crate::db::DatabaseConnection, query: &str) -> Result<Stri
     let host = js(conn.host.as_deref().unwrap_or("localhost"));
     let port = conn.port.unwrap_or(0);
     let user = js(conn.username.as_deref().unwrap_or(""));
-    let pass = js(conn.password.as_deref().unwrap_or(""));
+    // Looked up when the code runs, so that code inserted into a notebook does
+    // not carry the password with it.
+    let pass = format!("prism.secret({})", js(&conn.id));
     let db = js(&conn.database);
     // `q`/`db`/etc are already JSON-encoded, which is a valid Python string
     // literal — embed directly (no json.loads needed).
     match conn.db_type.as_str() {
         "sqlite" => Ok(format!(
-            "import sqlite3, pandas as pd\n_c=sqlite3.connect({db})\n_df=pd.read_sql_query({q}, _c)\n_c.close()\n_df"
+            "import sqlite3\nprism.query(sqlite3.connect({db}), {q})"
         )),
         "duckdb" => Ok(format!(
-            "import duckdb\nduckdb.connect({db}).execute({q}).df()"
+            "try:\n    import duckdb\nexcept ImportError:\n    raise ImportError('DuckDB needs its Python package: pip install duckdb') from None\nprism.query(duckdb.connect({db}), {q})"
         )),
         "postgresql" => Ok(format!(
-            "import pandas as pd\ntry:\n    import pg8000.dbapi as _pg\nexcept ImportError:\n    raise ImportError('PostgreSQL needs pg8000 (BSD): pip install pg8000')\n_c=_pg.connect(host={host}, port={port} or 5432, user={user}, password={pass}, database={db})\n_df=pd.read_sql_query({q}, _c)\n_c.close()\n_df"
+            "try:\n    import pg8000.dbapi as _pg\nexcept ImportError:\n    raise ImportError('PostgreSQL needs pg8000 (BSD): pip install pg8000') from None\nprism.query(_pg.connect(host={host}, port={port} or 5432, user={user}, password={pass}, database={db}), {q})"
         )),
         "mysql" => Ok(format!(
-            "import pandas as pd\ntry:\n    import pymysql as _my\nexcept ImportError:\n    raise ImportError('MySQL needs PyMySQL (MIT): pip install pymysql')\n_c=_my.connect(host={host}, port={port} or 3306, user={user}, password={pass}, database={db})\n_df=pd.read_sql_query({q}, _c)\n_c.close()\n_df"
+            "try:\n    import pymysql as _my\nexcept ImportError:\n    raise ImportError('MySQL needs PyMySQL (MIT): pip install pymysql') from None\nprism.query(_my.connect(host={host}, port={port} or 3306, user={user}, password={pass}, database={db}), {q})"
         )),
         "mongodb" => Err("MongoDB is not a SQL source".to_string()),
         other => Err(format!("unsupported database type: {other}")),
@@ -2132,6 +2189,30 @@ pub struct DatabaseList {
     pub databases: Vec<crate::db::DatabaseConnection>,
 }
 
+/// Write a file only its owner can read: these hold passwords.
+fn write_private(path: &std::path::Path, content: &str) {
+    use std::io::Write;
+    let Some(dir) = path.parent() else { return };
+    let _ = std::fs::create_dir_all(dir);
+    // Temporary files are created owner-only, and keep that when renamed.
+    if let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) {
+        if file.write_all(content.as_bytes()).is_ok() {
+            let _ = file.persist(path);
+        }
+    }
+}
+
+/// The connection without its password, for sending to clients.
+fn without_password(mut conn: crate::db::DatabaseConnection) -> crate::db::DatabaseConnection {
+    conn.password = None;
+    // A connection URL can hold one too: scheme://user:password@host
+    conn.url = conn.url.map(|url| match (url.split_once("://"), url.rfind('@')) {
+        (Some((scheme, _)), Some(at)) => format!("{scheme}://{}", &url[at + 1..]),
+        _ => url,
+    });
+    conn
+}
+
 fn databases_path() -> String {
     format!("{}/.prismnote/databases.json", default_dir())
 }
@@ -2145,17 +2226,13 @@ fn load_databases() -> Vec<crate::db::DatabaseConnection> {
 
 fn save_databases(dbs: &[crate::db::DatabaseConnection]) {
     if let Ok(json) = serde_json::to_string_pretty(dbs) {
-        let path = databases_path();
-        if let Some(dir) = std::path::Path::new(&path).parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, json);
+        write_private(std::path::Path::new(&databases_path()), &json);
     }
 }
 
 pub async fn list_databases() -> Json<DatabaseList> {
     Json(DatabaseList {
-        databases: load_databases(),
+        databases: load_databases().into_iter().map(without_password).collect(),
     })
 }
 
@@ -2166,19 +2243,27 @@ pub async fn create_database(
     req.created_at = chrono::Local::now().to_rfc3339();
 
     if let Err(_) = crate::db::DatabaseManager::validate_connection(&req) {
-        return (StatusCode::BAD_REQUEST, Json(req));
+        return (StatusCode::BAD_REQUEST, Json(without_password(req)));
     }
 
     let mut dbs = load_databases();
     dbs.push(req.clone());
     save_databases(&dbs);
-    (StatusCode::CREATED, Json(req))
+    (StatusCode::CREATED, Json(without_password(req)))
 }
 
 pub async fn test_database(
-    Path(_id): Path<String>,
-    Json(req): Json<crate::db::DatabaseConnection>,
+    Path(id): Path<String>,
+    Json(mut req): Json<crate::db::DatabaseConnection>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    // Clients are not given saved passwords, so they cannot send them back.
+    if req.password.as_deref().unwrap_or("").is_empty() {
+        let saved = load_databases().into_iter().find(|d| d.id == id);
+        // Only for the server it was saved for, or it could be sent elsewhere.
+        if let Some(saved) = saved.filter(|d| d.host == req.host && d.port == req.port) {
+            req.password = saved.password;
+        }
+    }
     match crate::db::DatabaseManager::test_connection(&req).await {
         Ok(message) => (
             StatusCode::OK,
@@ -2450,7 +2535,7 @@ pub async fn create_spark_session(
         shuffle_partitions: 200,
     };
 
-    let mut manager = crate::spark_manager::SparkManager::new();
+    let mut manager = spark().lock().await;
     match manager.create_session(config) {
         Ok(session) => (StatusCode::CREATED, Json(json!(session))),
         Err(e) => (
@@ -2461,7 +2546,7 @@ pub async fn create_spark_session(
 }
 
 pub async fn list_spark_sessions() -> Json<serde_json::Value> {
-    let manager = crate::spark_manager::SparkManager::new();
+    let manager = spark().lock().await;
     let sessions = manager.list_sessions();
     Json(json!({
         "sessions": sessions,
@@ -2472,7 +2557,7 @@ pub async fn list_spark_sessions() -> Json<serde_json::Value> {
 pub async fn get_spark_session(
     Path(app_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::spark_manager::SparkManager::new();
+    let manager = spark().lock().await;
     match manager.get_session(&app_id) {
         Some(session) => (StatusCode::OK, Json(json!(session))),
         None => (
@@ -2527,6 +2612,26 @@ pub struct CreateCloudWarehouseConnectionRequest {
     pub region: Option<String>,
     pub project_id: Option<String>,
     pub account_id: Option<String>,
+    /// Snowflake: the virtual warehouse to run queries on.
+    #[serde(default)]
+    pub warehouse_id: Option<String>,
+    /// Databricks needs `http_path` here, and Athena `s3_staging_dir`.
+    #[serde(default)]
+    pub credentials: std::collections::HashMap<String, String>,
+}
+
+/// The setting a warehouse cannot be queried without, if it is missing.
+fn missing_warehouse_setting(req: &CreateCloudWarehouseConnectionRequest) -> Option<&'static str> {
+    let missing = |value: Option<&String>| value.is_none_or(|v| v.trim().is_empty());
+    let credential = |key: &str| missing(req.credentials.get(key));
+    match req.warehouse_type.as_str() {
+        "databricks" if credential("http_path") => Some("credentials.http_path"),
+        "athena" if credential("s3_staging_dir") => Some("credentials.s3_staging_dir"),
+        "athena" if missing(req.region.as_ref()) => Some("region"),
+        "snowflake" if missing(req.account_id.as_ref()) => Some("account_id"),
+        "bigquery" if missing(req.project_id.as_ref()) => Some("project_id"),
+        _ => None,
+    }
 }
 
 // Cloud warehouse connection persistence (mirrors databases.json).
@@ -2541,12 +2646,18 @@ fn load_warehouses() -> Vec<crate::cloud_warehouse::CloudWarehouseConnection> {
 }
 fn save_warehouses(ws: &[crate::cloud_warehouse::CloudWarehouseConnection]) {
     if let Ok(json) = serde_json::to_string_pretty(ws) {
-        let path = warehouses_path();
-        if let Some(dir) = std::path::Path::new(&path).parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, json);
+        write_private(std::path::Path::new(&warehouses_path()), &json);
     }
+}
+
+/// A warehouse connection as sent to clients: without its secrets.
+fn warehouse_json(conn: crate::cloud_warehouse::CloudWarehouseConnection) -> serde_json::Value {
+    let mut value = json!(conn);
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("password");
+        fields.remove("credentials");
+    }
+    value
 }
 
 /// Generate Python that runs `query` against a cloud warehouse using its official
@@ -2561,7 +2672,7 @@ fn warehouse_query_py(
     let host = js(conn.host.as_deref().unwrap_or(""));
     let port = conn.port.unwrap_or(0);
     let user = js(&conn.username);
-    let pass = js(&conn.password);
+    let pass = format!("prism.secret({})", js(&conn.id)); // see db_query_py
     let db = js(&conn.database);
     let region = js(conn.region.as_deref().unwrap_or(""));
     let project = js(conn.project_id.as_deref().unwrap_or(""));
@@ -2601,6 +2712,10 @@ fn warehouse_query_py(
 pub async fn create_cloud_warehouse_connection(
     Json(req): Json<CreateCloudWarehouseConnectionRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(setting) = missing_warehouse_setting(&req) {
+        let error = format!("{} connections need {setting}", req.warehouse_type);
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": error })));
+    }
     let warehouse_type = match req.warehouse_type.as_str() {
         "snowflake" => crate::cloud_warehouse::CloudWarehouseType::Snowflake,
         "bigquery" => crate::cloud_warehouse::CloudWarehouseType::BigQuery,
@@ -2627,11 +2742,11 @@ pub async fn create_cloud_warehouse_connection(
         database: req.database,
         username: req.username,
         password: req.password,
-        credentials: std::collections::HashMap::new(),
+        credentials: req.credentials,
         region: req.region,
         project_id: req.project_id,
         account_id: req.account_id,
-        warehouse_id: None,
+        warehouse_id: req.warehouse_id,
         timeout_seconds: 30,
         created_at: chrono::Local::now().to_rfc3339(),
     };
@@ -2639,17 +2754,22 @@ pub async fn create_cloud_warehouse_connection(
     let mut ws = load_warehouses();
     ws.push(conn.clone());
     save_warehouses(&ws);
-    (StatusCode::CREATED, Json(json!(conn)))
+    (StatusCode::CREATED, Json(warehouse_json(conn)))
 }
 
 pub async fn list_cloud_warehouse_connections() -> Json<serde_json::Value> {
-    Json(json!({ "connections": load_warehouses() }))
+    let connections: Vec<_> = load_warehouses().into_iter().map(warehouse_json).collect();
+    Json(json!({ "connections": connections }))
 }
 
 pub async fn test_cloud_warehouse_connection(
     Path(_id): Path<String>,
     Json(req): Json<CreateCloudWarehouseConnectionRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(setting) = missing_warehouse_setting(&req) {
+        let error = format!("{} connections need {setting}", req.warehouse_type);
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": error })));
+    }
     let warehouse_type = match req.warehouse_type.as_str() {
         "snowflake" => crate::cloud_warehouse::CloudWarehouseType::Snowflake,
         "bigquery" => crate::cloud_warehouse::CloudWarehouseType::BigQuery,
@@ -2676,11 +2796,11 @@ pub async fn test_cloud_warehouse_connection(
         database: req.database,
         username: req.username,
         password: req.password,
-        credentials: std::collections::HashMap::new(),
+        credentials: req.credentials,
         region: req.region,
         project_id: req.project_id,
         account_id: req.account_id,
-        warehouse_id: None,
+        warehouse_id: req.warehouse_id,
         timeout_seconds: 30,
         created_at: chrono::Local::now().to_rfc3339(),
     };
@@ -2732,10 +2852,19 @@ pub async fn execute_cloud_warehouse_query(
     }
 }
 
+/// A manager that knows the saved connections.
+fn saved_warehouses() -> crate::cloud_warehouse::CloudWarehouseManager {
+    let mut manager = crate::cloud_warehouse::CloudWarehouseManager::new();
+    for connection in load_warehouses() {
+        let _ = manager.add_connection(connection);
+    }
+    manager
+}
+
 pub async fn get_cloud_warehouse_databases(
     Path(id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::cloud_warehouse::CloudWarehouseManager::new();
+    let manager = saved_warehouses();
 
     match manager.get_databases(&id).await {
         Ok(databases) => (StatusCode::OK, Json(json!({"databases": databases}))),
@@ -2749,7 +2878,7 @@ pub async fn get_cloud_warehouse_databases(
 pub async fn get_cloud_warehouse_tables(
     Path((id, database)): Path<(String, String)>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::cloud_warehouse::CloudWarehouseManager::new();
+    let manager = saved_warehouses();
 
     match manager.get_tables(&id, &database).await {
         Ok(tables) => (StatusCode::OK, Json(json!({"tables": tables}))),
@@ -2764,7 +2893,7 @@ pub async fn estimate_cloud_query_cost(
     Path(id): Path<String>,
     Json(req): Json<ExecuteSQLRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::cloud_warehouse::CloudWarehouseManager::new();
+    let manager = saved_warehouses();
 
     match manager.estimate_query_cost(&id, &req.query) {
         Ok(estimate) => (StatusCode::OK, Json(json!(estimate))),
@@ -2776,6 +2905,24 @@ pub async fn estimate_cloud_query_cost(
 }
 
 // AI Training and fine-tuning
+
+/// Jobs and endpoints started since the server did.
+fn training() -> &'static tokio::sync::Mutex<crate::ai_training::AITrainingManager> {
+    static MANAGER: std::sync::OnceLock<
+        tokio::sync::Mutex<crate::ai_training::AITrainingManager>,
+    > = std::sync::OnceLock::new();
+    MANAGER.get_or_init(|| {
+        let key = std::env::var("RUNPOD_API_KEY").ok();
+        tokio::sync::Mutex::new(crate::ai_training::AITrainingManager::new(key))
+    })
+}
+
+/// Spark sessions registered since the server started.
+fn spark() -> &'static tokio::sync::Mutex<crate::spark_manager::SparkManager> {
+    static MANAGER: std::sync::OnceLock<tokio::sync::Mutex<crate::spark_manager::SparkManager>> =
+        std::sync::OnceLock::new();
+    MANAGER.get_or_init(|| tokio::sync::Mutex::new(crate::spark_manager::SparkManager::new()))
+}
 #[derive(Deserialize)]
 pub struct CreateFineTuningJobRequest {
     pub model_name: String,
@@ -2824,8 +2971,7 @@ pub async fn create_fine_tuning_job(
         save_steps: 500,
     };
 
-    let mut manager =
-        crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let mut manager = training().lock().await;
 
     match manager.create_fine_tuning_job(config) {
         Ok(job) => (StatusCode::CREATED, Json(json!(job))),
@@ -2837,7 +2983,7 @@ pub async fn create_fine_tuning_job(
 }
 
 pub async fn list_fine_tuning_jobs() -> Json<serde_json::Value> {
-    let manager = crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let manager = training().lock().await;
     let jobs = manager.list_jobs();
     Json(json!({"jobs": jobs}))
 }
@@ -2845,7 +2991,7 @@ pub async fn list_fine_tuning_jobs() -> Json<serde_json::Value> {
 pub async fn get_fine_tuning_job(
     Path(job_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let manager = training().lock().await;
 
     match manager.get_job(&job_id) {
         Some(job) => (StatusCode::OK, Json(json!(job))),
@@ -2859,8 +3005,7 @@ pub async fn get_fine_tuning_job(
 pub async fn start_fine_tuning_job(
     Path(job_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let mut manager =
-        crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let mut manager = training().lock().await;
 
     match manager.start_job(&job_id).await {
         Ok(job) => (StatusCode::OK, Json(json!(job))),
@@ -2874,8 +3019,7 @@ pub async fn start_fine_tuning_job(
 pub async fn cancel_fine_tuning_job(
     Path(job_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let mut manager =
-        crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let mut manager = training().lock().await;
 
     match manager.cancel_job(&job_id).await {
         Ok(_) => (StatusCode::OK, Json(json!({"status": "cancelled"}))),
@@ -2887,7 +3031,7 @@ pub async fn cancel_fine_tuning_job(
 }
 
 pub async fn list_model_checkpoints(Path(job_id): Path<String>) -> Json<serde_json::Value> {
-    let manager = crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let manager = training().lock().await;
     let checkpoints = manager.list_checkpoints(&job_id);
     Json(json!({"checkpoints": checkpoints}))
 }
@@ -2895,8 +3039,7 @@ pub async fn list_model_checkpoints(Path(job_id): Path<String>) -> Json<serde_js
 pub async fn deploy_inference_endpoint(
     Path(checkpoint_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let mut manager =
-        crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let mut manager = training().lock().await;
 
     match manager.deploy_endpoint(&checkpoint_id).await {
         Ok(endpoint) => (StatusCode::CREATED, Json(json!(endpoint))),
@@ -2908,7 +3051,7 @@ pub async fn deploy_inference_endpoint(
 }
 
 pub async fn list_inference_endpoints() -> Json<serde_json::Value> {
-    let manager = crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let manager = training().lock().await;
     let endpoints = manager.list_endpoints();
     Json(json!({"endpoints": endpoints}))
 }
@@ -2916,8 +3059,7 @@ pub async fn list_inference_endpoints() -> Json<serde_json::Value> {
 pub async fn delete_inference_endpoint(
     Path(endpoint_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let mut manager =
-        crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let mut manager = training().lock().await;
 
     match manager.delete_endpoint(&endpoint_id).await {
         Ok(_) => (StatusCode::NO_CONTENT, Json(json!({"status": "deleted"}))),
@@ -2929,7 +3071,7 @@ pub async fn delete_inference_endpoint(
 }
 
 pub async fn get_runpod_instances() -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let manager = training().lock().await;
 
     match manager.get_runpod_instances().await {
         Ok(instances) => (StatusCode::OK, Json(json!({"instances": instances}))),

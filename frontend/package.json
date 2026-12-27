@@ -25,6 +25,7 @@
     "cytoscape-cose-bilkent": "^4.1.0",
     "cytoscape-dagre": "^4.0.0",
     "lucide-react": "^1.21.0",
+    "monaco-editor": "^0.57.0",
     "postcss": "^8.5.15",
     "react": "^19.2.6",
     "react-cytoscapejs": "^2.0.0",

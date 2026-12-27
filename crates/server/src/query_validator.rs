@@ -57,7 +57,8 @@ impl QueryValidator {
         }
 
         // Strip comments to prevent bypass (-- and /* */)
-        let stripped = Self::strip_comments(trimmed);
+        // and blank out quoted text: `SELECT 'GRANT me'` grants nothing.
+        let stripped = Self::blank_quoted(&Self::strip_comments(trimmed));
 
         // Check nesting depth (parentheses)
         Self::check_nesting_depth(&stripped)?;
@@ -69,7 +70,7 @@ impl QueryValidator {
         Self::check_injection_patterns(&stripped)?;
 
         // Check for comment-based injection
-        Self::check_comment_injection(query)?;
+        Self::check_comment_injection(&stripped)?;
 
         Ok(())
     }
@@ -131,6 +132,28 @@ impl QueryValidator {
         result
     }
 
+    /// Remove what is inside quotes, keeping the quotes. A doubled quote inside
+    /// (`'it''s'`) reads as two strings side by side, which is just as good.
+    fn blank_quoted(query: &str) -> String {
+        let mut open = None;
+        query
+            .chars()
+            .filter(|&c| match open {
+                Some(quote) if c == quote => {
+                    open = None;
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    if c == '\'' || c == '"' {
+                        open = Some(c);
+                    }
+                    true
+                }
+            })
+            .collect()
+    }
+
     /// Check parentheses nesting depth to prevent deeply nested queries
     fn check_nesting_depth(query: &str) -> Result<()> {
         let mut depth: usize = 0;
@@ -188,7 +211,7 @@ impl QueryValidator {
     fn check_injection_patterns(query: &str) -> Result<()> {
         // Pattern 1: OR 1=1 (classic injection)
         if query.to_uppercase().contains("OR 1=1")
-            || query.to_uppercase().contains("OR '1'='1'")
+            || query.to_uppercase().contains("OR ''=''")
             || query.to_uppercase().contains("OR TRUE")
         {
             return Err(anyhow!("Detected classic OR 1=1 injection pattern"));
@@ -286,6 +309,21 @@ mod tests {
         // query via a semicolon is still rejected.
         assert!(QueryValidator::validate("SELECT 1; DROP TABLE users").is_err());
         assert!(QueryValidator::validate("SELECT 1; DELETE FROM users").is_err());
+    }
+
+    #[test]
+    fn quoted_text_and_comments_are_not_commands() {
+        for query in [
+            "SELECT 'GRANT me'",
+            "SELECT 'a;b;c', 'it''s; DROP TABLE x'",
+            r#"SELECT "execute" FROM t"#,
+            "SELECT 1 -- DROP this later",
+        ] {
+            assert!(QueryValidator::validate(query).is_ok(), "{query}");
+        }
+        for query in ["SELECT 'x'; DROP TABLE t", "SELECT 1 WHERE a='' OR '1'='1'"] {
+            assert!(QueryValidator::validate(query).is_err(), "{query}");
+        }
     }
 
     #[test]

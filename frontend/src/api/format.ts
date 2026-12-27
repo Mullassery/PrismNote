@@ -2,12 +2,20 @@ import axios from 'axios'
 import type { Monaco } from '@monaco-editor/react'
 import type { editor as MonacoEditorNS } from 'monaco-editor'
 
+let told = false
+
 /** Pretty-print Python via the backend (Black → autopep8). Returns the original
  *  code on any failure so formatting never loses the user's work. */
 export const formatCode = (code: string): Promise<string> =>
   axios
-    .post<{ code: string; changed: boolean }>('/api/format', { code })
-    .then((r) => r.data.code)
+    .post<{ code: string; changed: boolean; error?: string }>('/api/format', { code })
+    .then((r) => {
+      if (r.data.error && !told) {
+        told = true // once: pasting formats too
+        alert(r.data.error)
+      }
+      return r.data.code
+    })
     .catch(() => code)
 
 let registered = false

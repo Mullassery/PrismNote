@@ -30,3 +30,5 @@ export const hasUnsavedChanges = (state: RootState, id: string) => {
   const notebook = currentNotebook?.id === id ? currentNotebook : notebooks.find((n) => n.id === id)
   return notebook !== undefined && notebook !== saved[id]
 }
+
+export const isCellRunning = (state: RootState, cellId: string) => state.notebook.running.includes(cellId)

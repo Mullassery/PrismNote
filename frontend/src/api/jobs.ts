@@ -31,7 +31,13 @@ export async function listJobs(): Promise<JobSummary[]> {
   return res.data.jobs
 }
 
-export async function createJob(name: string, cells: string[], schedule: Schedule) {
+export interface JobCell {
+  source: string
+  language?: string
+  sql_connection?: string
+}
+
+export async function createJob(name: string, cells: JobCell[], schedule: Schedule) {
   await axios.post('/api/jobs', { name, cells, schedule })
 }
 

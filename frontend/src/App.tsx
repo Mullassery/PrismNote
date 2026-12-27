@@ -41,9 +41,10 @@ import UnifiedSearch from './components/UnifiedSearch'
 import CommandPalette, { type Command } from './components/CommandPalette'
 import SettingsModal from './components/SettingsModal'
 import KeyboardShortcutsModal from './components/KeyboardShortcutsModal'
-import { useNotebookStore, getNotebookState, saveCurrentNotebook } from './hooks/useNotebookRedux'
+import { useNotebookStore, getNotebookState, runCells, saveCurrentNotebook } from './hooks/useNotebookRedux'
 import { useWorkspace, openNotebookFile } from './hooks/useWorkspace'
 import { useAuth } from './hooks/useAuth'
+import { isInEditor, isTyping } from './lib/keyboard'
 import { cellSourceText } from './types/notebook'
 import type { LucideIcon } from 'lucide-react'
 
@@ -82,7 +83,7 @@ function App() {
     dbType: DbType
   } | null>(null)
   const [relationshipMapOpen, setRelationshipMapOpen] = useState(false)
-  const { currentNotebookId, currentNotebook, createNotebook, addCell, executeCell, updateCell, library, refreshLibrary, setCurrentNotebook } = useNotebookStore()
+  const { currentNotebookId, currentNotebook, createNotebook, addCell, updateCell, library, refreshLibrary, setCurrentNotebook } = useNotebookStore()
   const openFolder = useWorkspace((s) => s.openFolder)
 
   useEffect(() => {
@@ -157,25 +158,15 @@ function App() {
         // ⌘I toggles AI Assistant
         e.preventDefault()
         setAiOpen(prev => !prev)
-      } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'k' && !isInEditor(e.target)) {
         // ⌘K opens global search (Monaco intercepts it for in-cell AI when an
         // editor is focused, so this fires only outside a cell).
         e.preventDefault()
         setSearchOpen(true)
       } else if (mod && e.shiftKey && e.key === 'Enter') {
         e.preventDefault()
-        ;(async () => {
-          // Read fresh state — currentNotebook in closure is stale at mount time.
-          // Use getNotebookState() pattern (same as saveCurrent) to ensure we iterate
-          // over the current notebook's cells, not the mount-time null value.
-          const nb = getNotebookState().currentNotebook
-          if (nb) {
-            for (let i = 0; i < nb.cells.length; i++) {
-              if (nb.cells[i].cell_type === 'code') await executeCell(i)
-            }
-          }
-        })()
-
+        e.stopPropagation() // the editor would insert a line
+        runCells()
       } else if (mod && e.key === ',') {
         e.preventDefault()
         setOverlay('settings')
@@ -193,13 +184,14 @@ function App() {
       } else if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault()
         saveCurrentNotebook()
-      } else if (e.key === '?') {
+      } else if (e.key === '?' && !isTyping(e.target)) {
         e.preventDefault()
         setShortcutsOpen(true)
       }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    // Before the cell editor, which has its own use for ⌘⇧⏎.
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
   }, [])
 
   const applyTheme = (t: 'light' | 'dark') => {
@@ -276,13 +268,6 @@ function App() {
     createNotebook(name)
   }
 
-  const runAll = async () => {
-    if (!currentNotebook) return
-    for (let i = 0; i < currentNotebook.cells.length; i++) {
-      if (currentNotebook.cells[i].cell_type === 'code') await executeCell(i)
-    }
-  }
-
   // ── Command Palette command set ──
   const commands: Command[] = [
     { id: 'data-explorer', category: 'Explore', title: 'Open Data Explorer', shortcut: '⌘E', icon: <Table2 size={14} />, keywords: 'dataframe table grid columns schema statistics parquet csv iceberg duckdb', run: () => { closeCenterOverlays(); setExplorerPicker(true) } },
@@ -292,7 +277,7 @@ function App() {
     { id: 'open-file', category: 'File', title: 'Open File…', shortcut: '⌘O', icon: <FileUp size={14} />, keywords: 'notebook ipynb', run: openNotebookFile },
     { id: 'save', category: 'File', title: 'Save Notebook', shortcut: '⌘S', icon: <Save size={14} />, run: saveCurrentNotebook },
     { id: 'add-cell', category: 'Edit', title: 'Add Code Cell', icon: <Plus size={14} />, run: () => addCell('code') },
-    { id: 'run-all', category: 'Run', title: 'Run All Cells', shortcut: '⌘⇧⏎', icon: <Play size={14} />, run: runAll },
+    { id: 'run-all', category: 'Run', title: 'Run All Cells', shortcut: '⌘⇧⏎', icon: <Play size={14} />, run: () => runCells() },
     { id: 'jobs', category: 'Run', title: 'Jobs…', icon: <Briefcase size={14} />, keywords: 'schedule cron airflow', run: () => { closeCenterOverlays(); setJobsOpen(true) } },
     { id: 'git', category: 'Run', title: 'Source Control…', icon: <GitBranch size={14} />, keywords: 'git github commit push pull clone', run: () => { closeCenterOverlays(); setGitOpen(true) } },
     { id: 'deploy', category: 'Run', title: 'Deploy to Cloud…', icon: <Rocket size={14} />, keywords: 'docker kubernetes k8s fly deploy cloud', run: () => { closeCenterOverlays(); setDeployOpen(true) } },

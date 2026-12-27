@@ -3,6 +3,9 @@ import Editor, { DiffEditor } from '@monaco-editor/react'
 import type { Monaco } from '@monaco-editor/react'
 import type { editor as MonacoEditorNS } from 'monaco-editor'
 import axios from 'axios'
+import { useSelector } from 'react-redux'
+import { isCellRunning } from '../store/notebookSelectors'
+import type { RootState } from '../store/store'
 import MDPreview from '@uiw/react-markdown-preview'
 import { useEffect, useRef, useState, useCallback, memo } from 'react'
 import { Play, Trash2, Sparkles, Wand2, Check, X, Loader2, Square, ChevronDown, GripVertical } from 'lucide-react'
@@ -16,9 +19,7 @@ import { registerOllamaCompletions, registerSqlCompletions } from '../api/autoco
 import { registerPythonFormatter } from '../api/format'
 import { parseTraceback } from '../lib/pyerror'
 import { getMonacoMode, type CellLanguage } from '../lib/languages'
-import { executeSqlQuery, validateSqlQuery, type SqlExecutionError, type QueryResult } from '../lib/sqlExecutor'
 import SqlConnectionPicker from './SqlConnectionPicker'
-import SqlResultsView from './SqlResultsView'
 import type { Cell as CellData, CellOutput } from '../types/notebook'
 
 interface CellProps {
@@ -58,16 +59,10 @@ function CellInner({ cell, cellIndex }: CellProps) {
   const [isEditing, setIsEditing] = useState(!cell.source.length)
   const [collapsed, setCollapsed] = useState(false)
   const { updateCell, deleteCell, executeCell, currentNotebook } = useNotebookStore()
-  const [isExecuting, setIsExecuting] = useState(false)
+  const isExecuting = useSelector((state: RootState) => isCellRunning(state, cell.id))
   const [liveOut, setLiveOut] = useState('')
 
-  // Language support
-  const [language, setLanguage] = useState<CellLanguage>(cell.language || 'python')
-
-  // SQL-specific state
-  const [selectedSqlConnection, setSelectedSqlConnection] = useState(cell.sqlConnection || '')
-  const [sqlResult, setSqlResult] = useState<QueryResult | null>(null)
-  const [sqlError, setSqlError] = useState<SqlExecutionError | null>(null)
+  const language: CellLanguage = cell.language || 'python'
 
   // AI state
   const [aiOpen, setAiOpen] = useState(false)
@@ -127,53 +122,9 @@ function CellInner({ cell, cellIndex }: CellProps) {
     return subscribeCellStream(cell.id, (text) => setLiveOut((prev) => prev + text))
   }, [cell.id, cell.cell_type])
 
-  const handleRun = async () => {
-    setIsExecuting(true)
+  const handleRun = () => {
     setLiveOut('')
-    setSqlResult(null)
-    setSqlError(null)
-
-    try {
-      // SQL execution path
-      if (language === 'sql') {
-        if (!selectedSqlConnection) {
-          setSqlError({
-            message: 'Please select a database connection',
-            dialect: 'sql',
-            originalError: 'No connection selected',
-          })
-          setIsExecuting(false)
-          return
-        }
-
-        const code = Array.isArray(cell.source) ? cell.source.join('') : cell.source
-
-        // Validate query
-        const validation = validateSqlQuery(code)
-        if (validation.warning) {
-          console.warn('SQL warning:', validation.warning)
-        }
-
-        // Execute query
-        try {
-          const result = await executeSqlQuery(selectedSqlConnection, cell.sqlConnection || 'postgresql', code)
-          setSqlResult(result)
-          setSqlError(null)
-        } catch (error: unknown) {
-          // executeSqlQuery always rejects with a normalized SqlExecutionError
-          // (see lib/sqlExecutor.ts's toSqlExecutionError/empty-query throw).
-          setSqlError(error as SqlExecutionError)
-          setSqlResult(null)
-        }
-        return
-      }
-
-      // Python execution path (existing behavior)
-      await executeCell(cellIndex, language, selectedSqlConnection)
-    } finally {
-      setIsExecuting(false)
-      setLiveOut('')
-    }
+    return executeCell(cellIndex)
   }
 
   // Context = the other code cells, so the model knows the surrounding notebook.
@@ -330,7 +281,6 @@ function CellInner({ cell, cellIndex }: CellProps) {
             <LanguageSelector
               value={language}
               onChange={(newLang) => {
-                setLanguage(newLang)
                 updateCell(cellIndex, { language: newLang })
               }}
               onlyExecutable={false}
@@ -343,9 +293,8 @@ function CellInner({ cell, cellIndex }: CellProps) {
           {/* SQL connection picker for SQL cells */}
           {cell.cell_type === 'code' && language === 'sql' && (
             <SqlConnectionPicker
-              selectedConnId={selectedSqlConnection}
+              selectedConnId={cell.sqlConnection}
               onSelect={(connId) => {
-                setSelectedSqlConnection(connId)
                 updateCell(cellIndex, { sqlConnection: connId })
               }}
             />
@@ -547,36 +496,6 @@ function CellInner({ cell, cellIndex }: CellProps) {
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" /> live
           </div>
           <pre className="whitespace-pre-wrap font-mono text-sm pn-text">{liveOut}</pre>
-        </div>
-      )}
-
-      {/* SQL results */}
-      {language === 'sql' && sqlResult && (
-        <div className="border-t pn-bd bg-[var(--pn-hover)] p-4">
-          <SqlResultsView result={sqlResult} />
-        </div>
-      )}
-
-      {/* SQL error */}
-      {language === 'sql' && sqlError && (
-        <div className="border-t pn-bd bg-red-900/20 p-4">
-          <div className="text-sm font-semibold text-red-400 mb-2">{sqlError.message}</div>
-          {sqlError.code && (
-            <div className="text-xs pn-faint mb-1">
-              Error code: <span className="font-mono">{sqlError.code}</span>
-            </div>
-          )}
-          {sqlError.line && (
-            <div className="text-xs pn-faint mb-1">Line {sqlError.line}</div>
-          )}
-          <details className="mt-2">
-            <summary className="text-xs pn-faint cursor-pointer hover:pn-text">
-              Raw error
-            </summary>
-            <pre className="mt-1 text-[10px] font-mono pn-faint bg-black/20 p-2 rounded overflow-auto max-h-40">
-              {sqlError.originalError}
-            </pre>
-          </details>
         </div>
       )}
 

@@ -34,13 +34,65 @@ pub struct JobRun {
     pub log: String,
 }
 
+/// A cell to run. In JSON it can be just its source, as all once were.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "JobCellJson")]
+pub struct JobCell {
+    pub source: String,
+    /// Language picked for the cell. Python if absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Saved database a SQL cell queries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql_connection: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JobCellJson {
+    Source(String),
+    Cell {
+        source: String,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        sql_connection: Option<String>,
+    },
+}
+
+impl From<String> for JobCell {
+    fn from(source: String) -> Self {
+        JobCell {
+            source,
+            ..Default::default()
+        }
+    }
+}
+
+impl From<JobCellJson> for JobCell {
+    fn from(json: JobCellJson) -> Self {
+        match json {
+            JobCellJson::Source(source) => source.into(),
+            JobCellJson::Cell {
+                source,
+                language,
+                sql_connection,
+            } => JobCell {
+                source,
+                language,
+                sql_connection,
+            },
+        }
+    }
+}
+
 /// A saved notebook (snapshot of its code cells) that can be run as a unit and,
 /// optionally, on a schedule — like an Airflow DAG run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
     pub name: String,
-    pub cells: Vec<String>, // code cell sources, in order
+    pub cells: Vec<JobCell>, // code cells, in order
     #[serde(default)]
     pub schedule: Schedule,
     pub created_at: String,
@@ -73,5 +125,18 @@ pub fn save_jobs(jobs: &[Job]) {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(path, json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jobs_saved_before_cells_had_languages_still_load() {
+        let cells: Vec<JobCell> =
+            serde_json::from_str(r#"["x = 1", {"source": "ls", "language": "bash"}]"#).unwrap();
+        assert_eq!(cells[0], "x = 1".to_string().into());
+        assert_eq!(cells[1].language.as_deref(), Some("bash"));
     }
 }

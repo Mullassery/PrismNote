@@ -1,7 +1,8 @@
+import { cellSourceText } from '../types/notebook'
 import { useCallback } from 'react'
 import { useDispatch, useSelector } from 'react-redux'
 import type { AppDispatch } from '../store/store'
-import type { Cell, CellLanguage } from '../types/notebook'
+import type { Cell } from '../types/notebook'
 import { store } from '../store/store'
 import { apiErrorMessage } from '../lib/errors'
 import {
@@ -55,6 +56,32 @@ export async function saveCurrentNotebook(): Promise<boolean> {
   } catch (e) {
     alert(`"${notebook.name}" was NOT saved.\n\n${apiErrorMessage(e, 'Could not reach the server')}`)
     return false
+  }
+}
+
+/** Run one cell of the current notebook. Resolves to whether it succeeded.
+ * Reads the live store, so it is safe to call from any handler. */
+export async function runCell(index: number): Promise<boolean> {
+  const notebook = getNotebookState().currentNotebook
+  const cell = notebook?.cells[index]
+  if (!notebook || cell?.cell_type !== 'code') return true
+  const result = await store.dispatch(
+    executeCellAction({
+      notebookId: notebook.id,
+      cellId: cell.id,
+      code: cellSourceText(cell.source),
+      language: cell.language,
+      sqlConnection: cell.sqlConnection,
+    })
+  )
+  return executeCellAction.fulfilled.match(result) && !result.payload.outputs.some((o) => o.output_type === 'error')
+}
+
+/** Run cells in order, stopping at the first that fails (or is stopped). */
+export async function runCells(from = 0, to = getNotebookState().currentNotebook?.cells.length ?? 0) {
+  const id = getNotebookState().currentNotebookId
+  for (let i = from; i < to; i++) {
+    if (getNotebookState().currentNotebookId !== id || !(await runCell(i))) return
   }
 }
 
@@ -116,24 +143,7 @@ export function useNotebookStore() {
     [dispatch]
   )
 
-  const executeCell = useCallback(
-    async (index: number, language?: CellLanguage, sqlConnection?: string) => {
-      if (!currentNotebook) return
-      const cell = currentNotebook.cells[index]
-      if (!cell) return
-      const code = Array.isArray(cell.source) ? cell.source.join('') : cell.source
-      dispatch(
-        executeCellAction({
-          notebookId: currentNotebook.id,
-          cellId: cell.id,
-          code,
-          language,
-          sqlConnection,
-        })
-      )
-    },
-    [dispatch, currentNotebook]
-  )
+  const executeCell = useCallback((index: number) => runCell(index), [])
 
   const refreshLibrary = useCallback(() => {
     dispatch(fetchLibrary())

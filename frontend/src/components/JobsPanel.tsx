@@ -36,7 +36,11 @@ const [jobs, setJobs] = useState<JobSummary[]>([])
   const codeCells = () =>
     (currentNotebook?.cells ?? [])
       .filter((c: Cell) => c.cell_type === 'code')
-      .map((c: Cell) => cellSourceText(c.source))
+      .map((c: Cell) => ({
+        source: cellSourceText(c.source),
+        language: c.language,
+        sql_connection: c.sqlConnection,
+      }))
 
   const submitCreate = async () => {
     const cells = codeCells()

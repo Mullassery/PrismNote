@@ -34,6 +34,8 @@ interface NotebookState {
   currentNotebook: Notebook | null
   /** Each open notebook as last loaded or saved, to tell unsaved changes. */
   saved: Record<string, Notebook>
+  /** Cells waiting for a result, by id. */
+  running: string[]
   /** Notebooks stored in the server's notebooks folder. */
   library: { id: string; name: string }[]
   selectedCellIndex: number | null
@@ -49,6 +51,7 @@ const initialState: NotebookState = {
   currentNotebookId: null,
   currentNotebook: null,
   saved: {},
+  running: [],
   library: [],
   selectedCellIndex: null,
   clipboardCell: null,
@@ -198,6 +201,12 @@ function remove(state: NotebookState, id: string) {
   delete state.saved[id]
 }
 
+/** Drop one entry: a cell can be queued more than once. */
+function finishRun(state: NotebookState, cellId: string) {
+  const i = state.running.indexOf(cellId)
+  if (i >= 0) state.running.splice(i, 1)
+}
+
 /** Put a run's result into its cell, even if another notebook is now shown. */
 function setCellResult(
   state: NotebookState,
@@ -332,11 +341,16 @@ const notebookSlice = createSlice({
       .addCase(saveNotebook.fulfilled, (state, action) => {
         if (state.saved[action.payload.id]) state.saved[action.payload.id] = action.payload
       })
+      .addCase(executeCell.pending, (state, action) => {
+        state.running.push(action.meta.arg.cellId)
+      })
       .addCase(executeCell.fulfilled, (state, action) => {
+        finishRun(state, action.meta.arg.cellId)
         const { cellId, outputs, execution_count } = action.payload
         setCellResult(state, action.meta.arg.notebookId, cellId, { outputs, execution_count })
       })
       .addCase(executeCell.rejected, (state, action) => {
+        finishRun(state, action.meta.arg.cellId)
         const { notebookId, cellId } = action.meta.arg
         const text = [action.error.message ?? 'The cell could not be run']
         setCellResult(state, notebookId, cellId, { outputs: [{ output_type: 'error', text }] })

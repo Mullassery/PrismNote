@@ -31,10 +31,6 @@ export default function SqlConnectionPicker({
         const conns = await listDatabases()
         setConnections(conns)
 
-        // Auto-select first connection if none selected
-        if (!selectedConnId && conns.length > 0) {
-          onSelect(conns[0].id, conns[0].db_type || 'postgresql')
-        }
       } catch (err) {
         console.error('Failed to load connections:', err)
       } finally {
@@ -43,7 +39,7 @@ export default function SqlConnectionPicker({
     }
 
     loadConnections()
-  }, [selectedConnId, onSelect])
+  }, [])
 
   const selectedConn = connections.find((c) => c.id === selectedConnId)
   const selectedDialect = selectedConn ? detectSqlDialect(selectedConn.db_type) : null
@@ -53,14 +49,6 @@ export default function SqlConnectionPicker({
       <div className="flex items-center gap-2 px-3 py-2 text-xs pn-faint">
         <Loader2 size={14} className="animate-spin" />
         <span>Loading databases...</span>
-      </div>
-    )
-  }
-
-  if (connections.length === 0) {
-    return (
-      <div className="px-3 py-2 text-xs pn-faint">
-        <span>No database connections available</span>
       </div>
     )
   }
@@ -79,7 +67,7 @@ export default function SqlConnectionPicker({
       >
         <Database size={14} />
         <span className="flex-1 text-left">
-          {selectedConn?.name || 'Select connection'}
+          {selectedConn?.name || (selectedConnId ? 'Missing connection' : 'DataFrames in this notebook')}
           {selectedConn && selectedDialect && (
             <span className="ml-1.5 opacity-70">({getSqlDialect(selectedDialect).name})</span>
           )}
@@ -90,6 +78,18 @@ export default function SqlConnectionPicker({
       {/* Dropdown menu */}
       {open && !disabled && (
         <div className="absolute top-10 left-0 z-20 min-w-[250px] pn-surface border pn-bd rounded-lg shadow-lg py-1">
+          <button
+            onClick={() => {
+              onSelect('', 'duckdb')
+              setOpen(false)
+            }}
+            className={`w-full text-left px-3 py-2 text-xs ${selectedConnId ? 'pn-faint hover:pn-text' : 'bg-blue-500/20 pn-text'}`}
+          >
+            DataFrames in this notebook
+          </button>
+          {connections.length === 0 && (
+            <div className="px-3 py-2 text-[11px] pn-faint">Add databases under Data Querying.</div>
+          )}
           {connections.map((conn) => {
             const dialect = detectSqlDialect(conn.db_type)
             const dialectConfig = getSqlDialect(dialect)
