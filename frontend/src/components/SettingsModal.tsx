@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { X, Palette, Type, Columns3, Bot, Check, Loader2, Search } from 'lucide-react'
-import { getAiConfig, setAiConfig, CLAUDE_MODELS, OPENAI_MODELS, validateTavilyKey } from '../api/ai'
+import { apiErrorMessage } from '../lib/errors'
+import { autoSaveOn, defaultCellLanguage, outputLimit, type DefaultCellLanguage } from '../lib/preferences'
+import { getAiConfig, setAiConfig, CLAUDE_MODELS, OPENAI_MODELS, webSearch } from '../api/ai'
 
 interface Props {
   onClose: () => void
@@ -31,15 +33,6 @@ function Section({ icon, title, children }: { icon: React.ReactNode; title: stri
       {children}
     </div>
   )
-}
-
-type DefaultCellLanguage = 'python' | 'sql' | 'javascript'
-const DEFAULT_CELL_LANGUAGES: DefaultCellLanguage[] = ['python', 'sql', 'javascript']
-/** Validate a value read back from localStorage (could be stale/corrupted/
- * from an older app version) against the values this setting actually
- * supports, falling back to 'python' rather than trusting it blindly. */
-function toDefaultCellLanguage(value: string | null): DefaultCellLanguage {
-  return value != null && (DEFAULT_CELL_LANGUAGES as string[]).includes(value) ? (value as DefaultCellLanguage) : 'python'
 }
 
 type SearchDepth = 'basic' | 'advanced'
@@ -80,20 +73,14 @@ export default function SettingsModal({ onClose, theme, setTheme, panels, toggle
   const [openaiKeySet, setOpenaiKeySet] = useState(false)
   const [tavilyKeySet, setTavilyKeySet] = useState(false)
   const [tavilyStatus, setTavilyStatus] = useState<'idle' | 'checking' | 'valid' | 'invalid'>('idle')
+  const [saveError, setSaveError] = useState('')
   const [aiState, setAiState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
   const [ollamaStatus, setOllamaStatus] = useState<'checking' | 'up' | 'down'>('checking')
 
   // Execution settings
-  const [defaultCellLanguage, setDefaultCellLanguage] = useState<DefaultCellLanguage>(() =>
-    toDefaultCellLanguage(localStorage.getItem('pn-default-lang'))
-  )
-  const [queryTimeout, setQueryTimeout] = useState<number>(() =>
-    parseInt(localStorage.getItem('pn-query-timeout') || '30', 10)
-  )
-  const [outputTruncation, setOutputTruncation] = useState<number>(() =>
-    parseInt(localStorage.getItem('pn-output-trunc') || '10000', 10)
-  )
-  const [autoSave, setAutoSave] = useState(() => localStorage.getItem('pn-autosave') !== 'false')
+  const [language, setLanguage] = useState(defaultCellLanguage)
+  const [outputChars, setOutputChars] = useState(outputLimit)
+  const [autoSave, setAutoSave] = useState(autoSaveOn)
 
   // Search settings
   const [searchResultCount, setSearchResultCount] = useState<number>(() =>
@@ -156,17 +143,18 @@ export default function SettingsModal({ onClose, theme, setTheme, panels, toggle
       if (claudeKey) setClaudeKeySet(true)
       if (openaiKey) setOpenaiKeySet(true)
       if (tavilyKey) {
+        setTavilyKeySet(true)
         setTavilyStatus('checking')
-        const valid = await validateTavilyKey(tavilyKey)
-        setTavilyStatus(valid ? 'valid' : 'invalid')
-        if (valid) setTavilyKeySet(true)
+        // Try it out with a real search.
+        setTavilyStatus(await webSearch('test').then(() => 'valid' as const, () => 'invalid' as const))
       }
       setClaudeKey(''); setOpenaiKey(''); setTavilyKey('')
       setAiState('saved')
       // tell the RHS AI panel to reload the provider/model/connection
       window.dispatchEvent(new Event('pn-ai-config'))
       setTimeout(() => setAiState('idle'), 2000)
-    } catch {
+    } catch (e) {
+      setSaveError(apiErrorMessage(e, 'unknown error'))
       setAiState('error')
     }
   }
@@ -175,18 +163,6 @@ export default function SettingsModal({ onClose, theme, setTheme, panels, toggle
     document.documentElement.style.setProperty('--pn-code-size', `${fontSize}px`)
     localStorage.setItem('pn-code-size', String(fontSize))
   }, [fontSize])
-
-  const saveExecutionSettings = () => {
-    localStorage.setItem('pn-default-lang', defaultCellLanguage)
-    localStorage.setItem('pn-query-timeout', String(queryTimeout))
-    localStorage.setItem('pn-output-trunc', String(outputTruncation))
-    localStorage.setItem('pn-autosave', String(autoSave))
-  }
-
-  const saveSearchSettings = () => {
-    localStorage.setItem('pn-search-results', String(searchResultCount))
-    localStorage.setItem('pn-search-depth', searchDepth)
-  }
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
@@ -315,21 +291,21 @@ export default function SettingsModal({ onClose, theme, setTheme, panels, toggle
             )}
 
             {/* Tavily web search API (optional for web search) */}
-            <Row label="Tavily API key (optional)" hint={tavilyKeySet ? 'Set — enables web search for AI queries' : 'Optional for web search capability'}>
+            <Row label="Tavily API key (optional)" hint={tavilyKeySet ? 'Set: the AI tab can search the web' : 'Lets the AI tab search the web'}>
               <div className="flex items-center gap-2">
                 <input type="password" value={tavilyKey} onChange={(e) => setTavilyKey(e.target.value)}
                   placeholder={tavilyKeySet ? '•••••••• saved' : 'tvly-…'}
                   className="w-52 text-[12px] px-2 py-1 rounded-lg pn-solid-bg border pn-bd pn-text outline-none focus:border-blue-500/60" />
                 {tavilyStatus === 'checking' && <Loader2 size={14} className="animate-spin pn-muted" />}
                 {tavilyStatus === 'valid' && <Check size={14} className="text-emerald-400" />}
-                {tavilyStatus === 'invalid' && <span className="text-[11px] text-rose-400">Invalid key</span>}
+                {tavilyStatus === 'invalid' && <span className="text-[11px] text-rose-400">Saved, but a test search failed</span>}
               </div>
             </Row>
 
             <div className="flex items-center justify-between pt-2">
               <span className="text-[12px] pn-faint flex items-center gap-1.5">
                 {aiState === 'saved' && <><Check size={13} className="text-emerald-400" /> Saved</>}
-                {aiState === 'error' && <span className="text-rose-400">Couldn’t save</span>}
+                {aiState === 'error' && <span className="text-rose-400">Couldn’t save: {saveError}</span>}
                 {provider !== 'ollama' && <span>Keys are stored locally in ~/.prismnote/ai_config.json</span>}
               </span>
               <button onClick={saveAi} disabled={aiState === 'saving'}
@@ -341,36 +317,33 @@ export default function SettingsModal({ onClose, theme, setTheme, panels, toggle
 
           <Section icon={<Columns3 size={13} />} title="Execution">
             <Row label="Default cell language" hint="Language for new cells">
-              <select value={defaultCellLanguage} onChange={(e) => { setDefaultCellLanguage(toDefaultCellLanguage(e.target.value)); saveExecutionSettings() }}
+              <select value={language} onChange={(e) => { setLanguage(e.target.value as DefaultCellLanguage); localStorage.setItem('pn-default-lang', e.target.value) }}
                 className="w-52 text-[12px] px-2 py-1 rounded-lg pn-solid-bg border pn-bd pn-text outline-none focus:border-blue-500/60">
                 <option value="python">Python</option>
                 <option value="sql">SQL</option>
                 <option value="javascript">JavaScript</option>
               </select>
             </Row>
-            <Row label="Query timeout" hint={`${queryTimeout}s max execution time`}>
-              <input type="range" min={5} max={300} value={queryTimeout} step={5}
-                onChange={(e) => { setQueryTimeout(parseInt(e.target.value)); saveExecutionSettings() }}
+            <Row label="Long output" hint={`Show the first ${outputChars.toLocaleString()} characters, the rest on request`}>
+              <input type="range" min={1000} max={100000} value={outputChars} step={1000}
+                onChange={(e) => { setOutputChars(parseInt(e.target.value)); localStorage.setItem('pn-output-trunc', e.target.value) }}
                 className="w-52 accent-blue-500" />
             </Row>
-            <Row label="Output truncation" hint={`${outputTruncation} chars per cell output`}>
-              <input type="range" min={1000} max={100000} value={outputTruncation} step={1000}
-                onChange={(e) => { setOutputTruncation(parseInt(e.target.value)); saveExecutionSettings() }}
-                className="w-52 accent-blue-500" />
+            <Row label="Auto-save notebook" hint="Saves to the opened file 2 seconds after a change">
+              <Toggle on={autoSave} onClick={() => { setAutoSave(!autoSave); localStorage.setItem('pn-save-automatically', String(!autoSave)) }} />
             </Row>
-            <Row label="Auto-save notebook"><Toggle on={autoSave} onClick={() => { setAutoSave(!autoSave); localStorage.setItem('pn-autosave', String(!autoSave)) }} /></Row>
           </Section>
 
           <Section icon={<Search size={13} />} title="Web Search">
             <Row label="Search results per query" hint="Tavily API result count (1–10)">
               <input type="range" min={1} max={10} value={searchResultCount}
-                onChange={(e) => { setSearchResultCount(parseInt(e.target.value)); saveSearchSettings() }}
+                onChange={(e) => { setSearchResultCount(parseInt(e.target.value)); localStorage.setItem('pn-search-results', e.target.value) }}
                 className="w-52 accent-blue-500" />
             </Row>
             <Row label="Search depth" hint="Basic = faster, Advanced = thorough">
               <div className="flex rounded-lg bg-[var(--pn-hover)] p-0.5 text-[12px]">
                 {(['basic', 'advanced'] as const).map((d) => (
-                  <button key={d} onClick={() => { setSearchDepth(d); saveSearchSettings() }}
+                  <button key={d} onClick={() => { setSearchDepth(d); localStorage.setItem('pn-search-depth', d) }}
                     className={`px-3 py-1 rounded-md capitalize ${searchDepth === d ? 'prism-bg text-white' : 'pn-muted'}`}>
                     {d}
                   </button>

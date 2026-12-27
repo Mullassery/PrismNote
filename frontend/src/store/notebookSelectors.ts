@@ -32,3 +32,7 @@ export const hasUnsavedChanges = (state: RootState, id: string) => {
 }
 
 export const isCellRunning = (state: RootState, cellId: string) => state.notebook.running.includes(cellId)
+
+/** Whether any cell of the shown notebook is running. */
+export const selectCurrentRunning = (state: RootState) =>
+  !!state.notebook.currentNotebook?.cells.some((c) => state.notebook.running.includes(c.id))

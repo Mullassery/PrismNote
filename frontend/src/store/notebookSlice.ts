@@ -226,7 +226,7 @@ const notebookSlice = createSlice({
   name: 'notebook',
   initialState,
   reducers: {
-    addCell: (state, action: PayloadAction<{ type: 'code' | 'markdown'; index?: number }>) => {
+    addCell: (state, action: PayloadAction<{ type: 'code' | 'markdown'; index?: number; language?: CellLanguage }>) => {
       if (!state.currentNotebook) return
       const newCell: Cell = {
         id: Math.random().toString(36),
@@ -235,6 +235,7 @@ const notebookSlice = createSlice({
         outputs: [],
         execution_count: null,
         metadata: {},
+        ...(action.payload.language ? { language: action.payload.language } : {}),
       }
       const at = action.payload.index == null ? state.currentNotebook.cells.length : Math.max(0, Math.min(action.payload.index, state.currentNotebook.cells.length))
       state.currentNotebook.cells.splice(at, 0, newCell)

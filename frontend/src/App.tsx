@@ -28,7 +28,8 @@ import DataExplorer, { ExplorerPicker, type ExplorerTarget } from './components/
 import DataCatalogPanel from './components/DataCatalogPanel'
 import AIAssistant from './components/AIAssistant'
 import { useViz } from './hooks/useViz'
-import { useExplorerRequest } from './hooks/useExplorerRequest'
+import { getAiConfig } from './api/ai'
+import { isDataFile, useExplorerRequest } from './hooks/useExplorerRequest'
 import JobsPanel from './components/JobsPanel'
 import GitPanel from './components/GitPanel'
 import DeployPanel from './components/DeployPanel'
@@ -37,15 +38,20 @@ import FileExplorer from './components/FileExplorer'
 import BottomPanel, { type BottomPanelTab } from './components/BottomPanel'
 import PlotsPanel from './components/PlotsPanel'
 import MenuBar from './components/MenuBar'
-import UnifiedSearch from './components/UnifiedSearch'
+import UnifiedSearch, { type SearchResult } from './components/UnifiedSearch'
+import ConnectionChooser from './components/ConnectionChooser'
 import CommandPalette, { type Command } from './components/CommandPalette'
 import SettingsModal from './components/SettingsModal'
 import KeyboardShortcutsModal from './components/KeyboardShortcutsModal'
-import { useNotebookStore, getNotebookState, runCells, saveCurrentNotebook } from './hooks/useNotebookRedux'
-import { useWorkspace, openNotebookFile } from './hooks/useWorkspace'
+import { useNotebookStore, getNotebookState, runCells, saveCurrentNotebook, startAutoSave } from './hooks/useNotebookRedux'
+import { useWorkspace, openNotebookFile, openServerNotebook } from './hooks/useWorkspace'
 import { useAuth } from './hooks/useAuth'
 import { isInEditor, isTyping } from './lib/keyboard'
-import { cellSourceText } from './types/notebook'
+import { apiErrorMessage } from './lib/errors'
+import { usePythonVersion } from './hooks/usePythonVersion'
+import { selectCurrentRunning } from './store/notebookSelectors'
+import { useSelector } from 'react-redux'
+import { cellSourceLines, cellSourceText, errorFromOutputs } from './types/notebook'
 import type { LucideIcon } from 'lucide-react'
 
 function App() {
@@ -61,6 +67,8 @@ function App() {
   const [dataOpen, setDataOpen] = useState(false)
   const [plotsOpen, setPlotsOpen] = useState(false)
   const [catalogOpen, setCatalogOpen] = useState(false)
+  const [catalogEntry, setCatalogEntry] = useState<string | null>(null)
+  const [lineageTable, setLineageTable] = useState<string | null>(null)
   const [aiOpen, setAiOpen] = useState(false)
   const [explorer, setExplorer] = useState<{ target: ExplorerTarget; title: string } | null>(null)
   const [explorerPicker, setExplorerPicker] = useState(false)
@@ -83,8 +91,17 @@ function App() {
     dbType: DbType
   } | null>(null)
   const [relationshipMapOpen, setRelationshipMapOpen] = useState(false)
-  const { currentNotebookId, currentNotebook, createNotebook, addCell, updateCell, library, refreshLibrary, setCurrentNotebook } = useNotebookStore()
+  // Database for the map when no table was selected.
+  const [mapConnection, setMapConnection] = useState<{ connId: string; schemaName?: string; dbType: DbType } | null>(null)
+  const { currentNotebookId, currentNotebook, createNotebook, addCell, updateCell, library, refreshLibrary, setCurrentNotebook, selectedCellIndex, setSelectedCell } = useNotebookStore()
   const openFolder = useWorkspace((s) => s.openFolder)
+
+  const python = usePythonVersion()
+  const running = useSelector(selectCurrentRunning)
+
+  useEffect(() => startAutoSave(), [])
+  // Also tells autocomplete where Ollama is.
+  useEffect(() => { getAiConfig().catch(() => {}) }, [])
 
   useEffect(() => {
     const close = () => setRailMenu(null)
@@ -204,6 +221,7 @@ function App() {
   const togglePanel = (p: 'files' | 'terminal' | 'notebook') => setPanels((s) => ({ ...s, [p]: !s[p] }))
 
   const openTableMeta = (connId: string, tableName: string, schemaName: string, dbType: string) => {
+    setMapConnection((map) => (map?.connId === connId ? map : null))
     setSelectedTableMeta({ connId, tableName, schemaName, dbType: toDbType(dbType) })
     setTableMetaOpen(true)
   }
@@ -212,13 +230,66 @@ function App() {
   // SQL, Jobs, Git, Deploy). They are mutually exclusive — opening one closes
   // the others so they never stack and "trap" a hidden panel underneath.
   const closeCenterOverlays = () => {
-    setDataOpen(false); setJobsOpen(false); setGitOpen(false); setDeployOpen(false)
+    setDataOpen(false); setJobsOpen(false); setGitOpen(false); setDeployOpen(false); setCatalogOpen(false)
     setExplorer(null); setExplorerPicker(false)
   }
   /** Toggle a boolean center overlay, closing any other that's open. */
   const toggleCenter = (isOpen: boolean, open: () => void) => {
     closeCenterOverlays()
     if (!isOpen) open()
+  }
+
+  /** Show a cell of the current notebook, once it is on the page. */
+  const goToCell = (cellId: string) => {
+    const index = getNotebookState().currentNotebook?.cells.findIndex((c) => c.id === cellId) ?? -1
+    if (index < 0) return
+    setSelectedCell(index)
+    setTimeout(() => document.querySelector(`[data-cell-index="${index}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50)
+  }
+
+  const openSearchResult = async ({ category, title, target }: SearchResult) => {
+    closeCenterOverlays()
+    if (target.catalog_id) {
+      setCatalogEntry(target.catalog_id)
+      setCatalogOpen(true)
+    } else if (target.connection_id) {
+      setDataOpen(true)
+    } else if (target.path?.endsWith('.ipynb')) {
+      await openServerNotebook(target.path, title).catch((e) => alert(`Could not open ${title}: ${apiErrorMessage(e, 'unknown error')}`))
+    } else if (target.path && isDataFile(target.path)) {
+      setExplorer({ target: { source: { kind: 'file', path: target.path } }, title })
+    } else if (target.path) {
+      alert(`PrismNote opens notebooks and data files. This one is at:\n${target.path}`)
+    } else if (target.notebook_id) {
+      setPanels((p) => ({ ...p, notebook: true }))
+      await setCurrentNotebook(target.notebook_id)
+      if (target.cell_id) goToCell(target.cell_id)
+      if (category === 'variable') showBottomTab('variables')
+    }
+  }
+
+  const showBottomTab = (tab: BottomPanelTab) => {
+    setPanels((p) => ({ ...p, terminal: true }))
+    setBottomTab(tab)
+  }
+
+  // The cell the AI Assistant works on: the one last clicked.
+  const assistantIndex = selectedCellIndex ?? (currentNotebook?.cells.length === 1 ? 0 : -1)
+  const assistantCell = currentNotebook?.cells[assistantIndex]
+
+  const applyAiCode = (code: string, cellId?: string) => {
+    const { currentNotebook: open } = getNotebookState()
+    if (!open) return alert('Open a notebook first.')
+    const source = cellSourceLines(code)
+    if (cellId) {
+      const index = open.cells.findIndex((c) => c.id === cellId)
+      if (index < 0) return alert('That cell is not in the open notebook.')
+      updateCell(index, { source })
+    } else {
+      const at = assistantCell ? assistantIndex + 1 : open.cells.length
+      addCell('code', at, assistantCell?.language)
+      updateCell(at, { source })
+    }
   }
 
   // Data Explorer — the product's #1 surface. Opening with no target shows the
@@ -268,10 +339,12 @@ function App() {
     createNotebook(name)
   }
 
+  const relationshipMap = mapConnection ?? selectedTableMeta
+
   // ── Command Palette command set ──
   const commands: Command[] = [
     { id: 'data-explorer', category: 'Explore', title: 'Open Data Explorer', shortcut: '⌘E', icon: <Table2 size={14} />, keywords: 'dataframe table grid columns schema statistics parquet csv iceberg duckdb', run: () => { closeCenterOverlays(); setExplorerPicker(true) } },
-    { id: 'data-catalog', category: 'Explore', title: 'Data Catalog', icon: <Library size={14} />, keywords: 'catalog governance pii metadata lineage tables columns', run: () => { setCatalogOpen(true) } },
+    { id: 'data-catalog', category: 'Explore', title: 'Data Catalog', icon: <Library size={14} />, keywords: 'catalog governance pii metadata lineage tables columns', run: () => { closeCenterOverlays(); setCatalogOpen(true) } },
     { id: 'new-nb', category: 'File', title: 'New Notebook', shortcut: '⌘N', icon: <Plus size={14} />, run: newNotebook },
     { id: 'open-folder', category: 'File', title: 'Open Folder…', icon: <FolderOpen size={14} />, run: openFolder },
     { id: 'open-file', category: 'File', title: 'Open File…', shortcut: '⌘O', icon: <FileUp size={14} />, keywords: 'notebook ipynb', run: openNotebookFile },
@@ -422,18 +495,18 @@ function App() {
             {deployOpen && <DeployPanel onClose={() => setDeployOpen(false)} />}
             {dataOpen && <DataPanel onClose={() => setDataOpen(false)} />}
             {catalogOpen && (
-              <div className="absolute inset-0 z-20 flex">
-                <div className="flex-1 flex flex-col">
-                  <DataCatalogPanel />
-                  <div className="p-3 border-t pn-bd flex justify-end">
-                    <button
-                      onClick={() => setCatalogOpen(false)}
-                      className="px-4 py-2 rounded-lg bg-slate-700 text-slate-300 hover:bg-slate-600 text-sm font-medium transition"
-                    >
-                      Close Catalog
-                    </button>
-                  </div>
-                </div>
+              <div className="absolute inset-0 z-20">
+                <DataCatalogPanel
+                  notebookId={currentNotebook?.id}
+                  selected={catalogEntry}
+                  onClose={() => setCatalogOpen(false)}
+                  onViewLineage={async (entry) => {
+                    setCatalogOpen(false)
+                    await setCurrentNotebook(entry.notebook_id!)
+                    setLineageTable(entry.table_name)
+                    showBottomTab('lineage')
+                  }}
+                />
               </div>
             )}
             {explorerPicker && (
@@ -563,37 +636,26 @@ function App() {
               onHeightChange={setBottomHeight}
               terminalHistory={terminalHistory}
               onTerminalHistoryChange={setTerminalHistory}
+              lineageTable={lineageTable}
             />
           )}
         </div>
 
         {/* Right: AI Assistant */}
         {aiOpen && (
-          <div className="w-96 border-l pn-bd bg-slate-950/95 flex flex-col">
-            <div className="p-4 border-b border-slate-700 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Sparkles size={18} className="text-blue-400" />
-                <h2 className="font-semibold text-slate-100">AI Assistant</h2>
-              </div>
-              <button
-                onClick={() => setAiOpen(false)}
-                className="p-1 hover:bg-slate-800 rounded-lg transition-colors text-slate-400 hover:text-slate-200"
-              >
-                ×
-              </button>
-            </div>
-            <div className="flex-1 overflow-auto">
-              <AIAssistant
-                selectedCode={cellSourceText(currentNotebook?.cells?.[0]?.source)}
-                selectedLanguage="python"
-                hasError={false}
-                onCodeGenerated={(code) => {
-                  if (currentNotebook?.cells?.length) {
-                    updateCell(0, { source: code.split('\n').map(l => l + '\n') })
-                  }
-                }}
-              />
-            </div>
+          <div className="w-96 shrink-0 border-l pn-bd overflow-hidden">
+            <AIAssistant
+              cell={assistantCell && {
+                id: assistantCell.id,
+                number: assistantIndex + 1,
+                code: cellSourceText(assistantCell.source),
+                language: assistantCell.cell_type === 'markdown' ? 'markdown' : (assistantCell.language ?? 'python'),
+                error: errorFromOutputs(assistantCell.outputs) ?? undefined,
+              }}
+              onApply={applyAiCode}
+              onOpenSettings={() => setOverlay('settings')}
+              onClose={() => setAiOpen(false)}
+            />
           </div>
         )}
 
@@ -612,30 +674,34 @@ function App() {
         )}
 
         {/* Right: Relationship Map */}
-        {relationshipMapOpen && selectedTableMeta && (
+        {relationshipMapOpen && (relationshipMap ? (
           <RelationshipMap
-            connId={selectedTableMeta.connId}
-            schemaName={selectedTableMeta.schemaName}
-            dbType={selectedTableMeta.dbType}
-            onTableClick={() => {
-              setTableMetaOpen(true)
-            }}
+            connId={relationshipMap.connId}
+            schemaName={relationshipMap.schemaName}
+            dbType={relationshipMap.dbType}
+            onTableClick={(name) => openTableMeta(relationshipMap.connId, name, relationshipMap.schemaName ?? '', relationshipMap.dbType)}
             onClose={() => setRelationshipMapOpen(false)}
           />
-        )}
+        ) : (
+          <ConnectionChooser
+            onChoose={(c) => setMapConnection({ connId: c.id, dbType: toDbType(c.db_type) })}
+            onAdd={() => { closeCenterOverlays(); setDataOpen(true) }}
+            onClose={() => setRelationshipMapOpen(false)}
+          />
+        ))}
       </div>
 
       {/* Status bar */}
       <div className="h-6 shrink-0 prism-bg text-white/95 text-[11px] flex items-center px-3 gap-4 select-none">
-        <span className="flex items-center gap-1.5"><span className="w-1.5 h-1.5 rounded-full bg-emerald-300 shadow-[0_0_6px_#6ee7b7]" /> Python 3.11</span>
+        <span className="flex items-center gap-1.5"><span className={`w-1.5 h-1.5 rounded-full ${python === null ? 'bg-rose-400' : 'bg-emerald-300'}`} /> {python === null ? 'Python not found' : python}</span>
         <span className="opacity-90">{currentNotebook ? `${currentNotebook.name} · ${currentNotebook.cells.length} cells` : 'No notebook'}</span>
         <div className="flex-1" />
-        <span className="opacity-90">Kernel: idle</span>
+        {currentNotebook && <span className="opacity-90">Kernel: {running ? 'running' : 'idle'}</span>}
         <span className="opacity-90">UTF-8</span>
         <span className="font-medium">◆ PrismNote</span>
       </div>
 
-      {searchOpen && <UnifiedSearch onClose={() => setSearchOpen(false)} />}
+      {searchOpen && <UnifiedSearch onClose={() => setSearchOpen(false)} onSelect={openSearchResult} />}
       {overlay === 'command' && (
         <CommandPalette commands={commands} onClose={() => setOverlay(null)} placeholder="Type a command…" />
       )}

@@ -570,12 +570,14 @@ pub struct AIConfigDetail {
     pub openai_model: Option<String>,
     pub claude_key_set: bool,
     pub openai_key_set: bool,
+    pub tavily_key_set: bool,
 }
 
 pub async fn get_ai_config(State(state): State<Arc<AppState>>) -> Json<AIConfigDetail> {
     match state.ai_engine.read().await.as_ref() {
         Some(engine) => {
             let c = engine.config();
+            let is_set = |key: &Option<String>| key.as_deref().is_some_and(|k| !k.is_empty());
             Json(AIConfigDetail {
                 configured: true,
                 provider: Some(c.provider.clone()),
@@ -583,16 +585,9 @@ pub async fn get_ai_config(State(state): State<Arc<AppState>>) -> Json<AIConfigD
                 ollama_model: c.ollama_model.clone(),
                 claude_model: c.claude_model.clone(),
                 openai_model: c.openai_model.clone(),
-                claude_key_set: c
-                    .claude_api_key
-                    .as_deref()
-                    .map(|k| !k.is_empty())
-                    .unwrap_or(false),
-                openai_key_set: c
-                    .openai_api_key
-                    .as_deref()
-                    .map(|k| !k.is_empty())
-                    .unwrap_or(false),
+                claude_key_set: is_set(&c.claude_api_key),
+                openai_key_set: is_set(&c.openai_api_key),
+                tavily_key_set: is_set(&c.tavily_api_key),
             })
         }
         None => Json(AIConfigDetail {
@@ -604,6 +599,7 @@ pub async fn get_ai_config(State(state): State<Arc<AppState>>) -> Json<AIConfigD
             openai_model: None,
             claude_key_set: false,
             openai_key_set: false,
+            tavily_key_set: false,
         }),
     }
 }
@@ -617,26 +613,31 @@ pub struct AIConfigRequest {
     pub claude_model: Option<String>,
     pub openai_api_key: Option<String>,
     pub openai_model: Option<String>,
+    pub tavily_api_key: Option<String>,
 }
 
 pub async fn set_ai_config(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<AIConfigRequest>,
 ) -> (StatusCode, Json<AIConfigResponse>) {
+    // The provider and its keys are shared by every account.
+    if !user.is_admin() {
+        let refused = AIConfigResponse {
+            configured: false,
+            provider: None,
+        };
+        return (StatusCode::FORBIDDEN, Json(refused));
+    }
     // Build the engine from the posted config, swap it in at runtime, and persist
     // it so the choice survives restarts. This is what makes the AI settings UI
     // actually take effect (previously it was a no-op).
     // Preserve already-saved API keys when the request omits them (the settings
     // UI only sends a key when the user types a new one), so changing provider or
     // model never silently wipes a stored key.
-    let (prev_claude, prev_openai) = {
-        match state.ai_engine.read().await.as_ref() {
-            Some(e) => (
-                e.config().claude_api_key.clone(),
-                e.config().openai_api_key.clone(),
-            ),
-            None => (None, None),
-        }
+    let previous = match state.ai_engine.read().await.as_ref() {
+        Some(engine) => engine.config().clone(),
+        None => Default::default(),
     };
     let keep = |new: Option<String>, prev: Option<String>| -> Option<String> {
         match new {
@@ -648,14 +649,15 @@ pub async fn set_ai_config(
         provider: req.provider.clone(),
         ollama_url: req.ollama_url.clone(),
         ollama_model: req.ollama_model.clone(),
-        claude_api_key: keep(req.claude_api_key.clone(), prev_claude),
+        claude_api_key: keep(req.claude_api_key.clone(), previous.claude_api_key),
         claude_model: req.claude_model.clone(),
-        openai_api_key: keep(req.openai_api_key.clone(), prev_openai),
+        openai_api_key: keep(req.openai_api_key.clone(), previous.openai_api_key),
         openai_model: req.openai_model.clone(),
+        tavily_api_key: keep(req.tavily_api_key.clone(), previous.tavily_api_key),
     };
 
     if let Ok(json) = serde_json::to_string_pretty(&config) {
-        let _ = std::fs::write(&state.ai_config_path, json);
+        write_private(std::path::Path::new(&state.ai_config_path), &json);
     }
 
     *state.ai_engine.write().await = Some(Arc::new(crate::ai::AIEngine::new(config)));
@@ -674,79 +676,67 @@ pub struct AIResponseData {
     pub suggestion: String,
 }
 
-pub async fn ai_explain(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<AIRequest>,
-) -> (StatusCode, Json<AIResponseData>) {
-    match state.ai_engine.read().await.as_ref() {
-        Some(engine) => match engine.explain(&req.code).await {
-            Ok(suggestion) => (StatusCode::OK, Json(AIResponseData { suggestion })),
-            Err(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(AIResponseData {
-                    suggestion: "Error getting AI response".to_string(),
-                }),
-            ),
-        },
-        None => (
+type AiReply = Result<Json<AIResponseData>, (StatusCode, Json<serde_json::Value>)>;
+
+/// The provider set up under Settings.
+async fn ai_engine(
+    state: &AppState,
+) -> Result<Arc<crate::ai::AIEngine>, (StatusCode, Json<serde_json::Value>)> {
+    // Cloned, so that a long answer does not hold up saving the settings.
+    state.ai_engine.read().await.clone().ok_or_else(|| {
+        (
             StatusCode::BAD_REQUEST,
-            Json(AIResponseData {
-                suggestion: "AI not configured".to_string(),
-            }),
-        ),
-    }
+            Json(json!({ "error": "No AI provider is set up. Choose one in Settings → AI Provider" })),
+        )
+    })
 }
 
-pub async fn ai_fix(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<AIRequest>,
-) -> (StatusCode, Json<AIResponseData>) {
-    match state.ai_engine.read().await.as_ref() {
-        Some(engine) => {
-            let error = req.error.as_deref().unwrap_or("Unknown error");
-            match engine.fix_error(&req.code, error).await {
-                Ok(suggestion) => (StatusCode::OK, Json(AIResponseData { suggestion })),
-                Err(_) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(AIResponseData {
-                        suggestion: "Error getting AI response".to_string(),
-                    }),
-                ),
-            }
-        }
-        None => (
-            StatusCode::BAD_REQUEST,
-            Json(AIResponseData {
-                suggestion: "AI not configured".to_string(),
-            }),
-        ),
-    }
+fn language(given: &Option<String>) -> &str {
+    given.as_deref().unwrap_or("python")
+}
+
+fn ai_failure(e: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({ "error": e.to_string() })),
+    )
+}
+
+fn ai_reply(answer: anyhow::Result<String>) -> AiReply {
+    answer
+        .map(|suggestion| Json(AIResponseData { suggestion }))
+        .map_err(ai_failure)
+}
+
+pub async fn ai_explain(State(state): State<Arc<AppState>>, Json(req): Json<AIRequest>) -> AiReply {
+    ai_reply(
+        ai_engine(&state)
+            .await?
+            .explain(&req.code, language(&req.language))
+            .await,
+    )
+}
+
+pub async fn ai_fix(State(state): State<Arc<AppState>>, Json(req): Json<AIRequest>) -> AiReply {
+    let error = req.error.as_deref().unwrap_or("Unknown error");
+    ai_reply(
+        ai_engine(&state)
+            .await?
+            .fix_error(&req.code, error, language(&req.language))
+            .await,
+    )
 }
 
 pub async fn ai_complete(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AIRequest>,
-) -> (StatusCode, Json<AIResponseData>) {
-    match state.ai_engine.read().await.as_ref() {
-        Some(engine) => match engine
-            .complete_code(&req.code, req.context.as_deref())
-            .await
-        {
-            Ok(suggestion) => (StatusCode::OK, Json(AIResponseData { suggestion })),
-            Err(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(AIResponseData {
-                    suggestion: "Error getting AI response".to_string(),
-                }),
-            ),
-        },
-        None => (
-            StatusCode::BAD_REQUEST,
-            Json(AIResponseData {
-                suggestion: "AI not configured".to_string(),
-            }),
-        ),
-    }
+) -> AiReply {
+    let engine = ai_engine(&state).await?;
+    ai_reply(
+        engine
+            .complete_code(&req.code, req.context.as_deref(), language(&req.language))
+            .await,
+    )
 }
 
 // ── Server-side filesystem browser ──────────────────────────────────────────
@@ -1095,32 +1085,76 @@ pub struct AIEditRequest {
     pub code: String,
     pub instruction: String,
     pub context: Option<String>,
+    pub language: Option<String>,
 }
 
 pub async fn ai_edit(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AIEditRequest>,
-) -> (StatusCode, Json<AIResponseData>) {
-    match state.ai_engine.read().await.as_ref() {
-        Some(engine) => match engine
-            .transform(&req.code, &req.instruction, req.context.as_deref())
-            .await
-        {
-            Ok(suggestion) => (StatusCode::OK, Json(AIResponseData { suggestion })),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(AIResponseData {
-                    suggestion: format!("AI error: {}", e),
-                }),
-            ),
-        },
-        None => (
-            StatusCode::BAD_REQUEST,
-            Json(AIResponseData {
-                suggestion: "AI not configured".to_string(),
-            }),
-        ),
-    }
+) -> AiReply {
+    let engine = ai_engine(&state).await?;
+    let context = req.context.as_deref();
+    ai_reply(
+        engine
+            .transform(
+                &req.code,
+                &req.instruction,
+                context,
+                language(&req.language),
+            )
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+pub struct AISqlRequest {
+    pub question: String,
+    #[serde(flatten)]
+    pub source: SchemaSource,
+}
+
+/// Write a SQL query for a question about a database, or a notebook's
+/// DataFrames. Only names and types of columns are sent to the AI provider.
+pub async fn ai_sql(
+    user: CurrentUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AISqlRequest>,
+) -> AiReply {
+    let schema = schema_of(&state, &user, req.source).await?;
+    let tables: Vec<String> = schema
+        .tables
+        .iter()
+        .map(|t| {
+            let columns: Vec<String> = t
+                .columns
+                .iter()
+                .map(|c| format!("{} {}", c.name, c.data_type))
+                .collect();
+            format!("{} ({})", t.name, columns.join(", "))
+        })
+        .collect();
+    let engine = ai_engine(&state).await?;
+    ai_reply(engine.nl_to_sql(&req.question, &tables.join("\n")).await)
+}
+
+#[derive(Deserialize)]
+pub struct WebSearchRequest {
+    pub query: String,
+    pub count: Option<u8>,
+    #[serde(default)]
+    pub thorough: bool,
+}
+
+pub async fn ai_web_search(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WebSearchRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let engine = ai_engine(&state).await?;
+    let results = engine
+        .web_search(&req.query, req.count.unwrap_or(5), req.thorough)
+        .await
+        .map_err(ai_failure)?;
+    Ok(Json(json!({ "results": results })))
 }
 
 // ── Cloud deployment: generate ready-to-use artifacts ────────────────────────
@@ -1767,46 +1801,22 @@ pub async fn kernel_variables(
 // route through the configured backend engine (non-streaming) so the same panel
 // works regardless of provider.
 #[derive(Deserialize)]
-pub struct ChatMessage {
-    pub role: String,
-    pub content: String,
-}
-#[derive(Deserialize)]
 pub struct AIChatRequest {
     pub system: Option<String>,
-    pub messages: Vec<ChatMessage>,
+    pub messages: Vec<crate::ai::Message>,
 }
 
 pub async fn ai_chat(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AIChatRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let engine = match state.ai_engine.read().await.as_ref() {
-        Some(e) => e.clone(),
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "No AI provider configured" })),
-            )
-        }
-    };
-    // Flatten the conversation into a single prompt (call_api is single-shot).
-    let mut prompt = String::new();
-    if let Some(sys) = req.system.as_ref() {
-        prompt.push_str(sys);
-        prompt.push_str("\n\n");
-    }
-    for m in &req.messages {
-        prompt.push_str(&format!("{}: {}\n", m.role.to_uppercase(), m.content));
-    }
-    prompt.push_str("ASSISTANT:");
-    match engine.call_api(&prompt).await {
-        Ok(reply) => (StatusCode::OK, Json(json!({ "reply": reply }))),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        ),
-    }
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let engine = ai_engine(&state).await?;
+    let system = req.system.as_deref().unwrap_or_default();
+    let reply = engine
+        .chat(system, &req.messages)
+        .await
+        .map_err(ai_failure)?;
+    Ok(Json(json!({ "reply": reply })))
 }
 
 // ── Code formatting (pretty-print) ────────────────────────────────────────────
@@ -4916,9 +4926,15 @@ pub async fn clear_cache(
 #[derive(Deserialize)]
 pub struct AutocompleteRequest {
     pub prefix: String,
-    /// The database the cell queries.
+    #[serde(flatten)]
+    pub source: SchemaSource,
+}
+
+#[derive(Deserialize)]
+pub struct SchemaSource {
+    /// A saved database.
     pub connection_id: Option<String>,
-    /// Without a connection: suggest this notebook's DataFrames.
+    /// Without a connection: this notebook's DataFrames.
     pub notebook_id: Option<String>,
 }
 
@@ -4944,20 +4960,19 @@ async fn database_schema(state: &Arc<AppState>, id: &str) -> Option<crate::sql_s
     Some(schema)
 }
 
-pub async fn sql_complete(
-    user: CurrentUser,
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<AutocompleteRequest>,
-) -> Result<Json<Vec<crate::sql_schema::CompletionSuggestion>>, (StatusCode, Json<serde_json::Value>)>
-{
+async fn schema_of(
+    state: &Arc<AppState>,
+    user: &CurrentUser,
+    source: SchemaSource,
+) -> Result<crate::sql_schema::SchemaInfo, (StatusCode, Json<serde_json::Value>)> {
     let mut schema = crate::sql_schema::SchemaInfo { tables: vec![] };
-    if let Some(id) = req.connection_id.filter(|id| !id.is_empty()) {
-        schema = database_schema(&state, &id).await.unwrap_or(schema);
-    } else if let Some(id) = req.notebook_id {
-        crate::workspace::check_access(&state, &user, &id, false).await?;
+    if let Some(id) = source.connection_id.filter(|id| !id.is_empty()) {
+        schema = database_schema(state, &id).await.unwrap_or(schema);
+    } else if let Some(id) = source.notebook_id {
+        crate::workspace::check_access(state, user, &id, false).await?;
         // Not worth starting a kernel for.
         if state.kernels.get(&id).await.is_some() {
-            let found = explore(&state, &id, "tables", json!({}))
+            let found = explore(state, &id, "tables", json!({}))
                 .await
                 .unwrap_or_default();
             let rows: Vec<serde_json::Value> = found["tables"]
@@ -4972,10 +4987,33 @@ pub async fn sql_complete(
             schema = crate::sql_schema::schema_from_rows(&rows);
         }
     }
+    Ok(schema)
+}
+
+pub async fn sql_complete(
+    user: CurrentUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AutocompleteRequest>,
+) -> Result<Json<Vec<crate::sql_schema::CompletionSuggestion>>, (StatusCode, Json<serde_json::Value>)>
+{
+    let schema = schema_of(&state, &user, req.source).await?;
     Ok(Json(crate::sql_schema::generate_suggestions(
         &schema,
         &req.prefix,
     )))
+}
+
+/// The Python that runs the cells, for the status bar.
+pub async fn python_version() -> Json<serde_json::Value> {
+    let run = tokio::process::Command::new(crate::kernel::python_binary())
+        .arg("--version")
+        .output()
+        .await;
+    let version = run
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    Json(json!({ "version": version }))
 }
 
 // ════════════════════════════════════════════════════════════════════════════

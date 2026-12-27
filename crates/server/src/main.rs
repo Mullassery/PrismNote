@@ -229,6 +229,7 @@ async fn main() -> anyhow::Result<()> {
             claude_model: std::env::var("PRISMNOTE_CLAUDE_MODEL").ok(),
             openai_api_key: std::env::var("OPENAI_API_KEY").ok(),
             openai_model: std::env::var("PRISMNOTE_OPENAI_MODEL").ok(),
+            tavily_api_key: std::env::var("TAVILY_API_KEY").ok(),
         };
         Some(Arc::new(ai::AIEngine::new(config)))
     } else if let Ok(text) = std::fs::read_to_string(&ai_config_path) {
@@ -348,6 +349,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/ai/fix", post(api::ai_fix))
         .route("/ai/complete", post(api::ai_complete))
         .route("/ai/edit", post(api::ai_edit))
+        .route("/ai/sql", post(api::ai_sql))
+        .route("/ai/web-search", post(api::ai_web_search))
+        .route("/kernel/python", get(api::python_version))
         .route("/fs/list", get(api::fs_list))
         .route("/fs/read", get(api::fs_read))
         .route("/fs/mkdir", post(api::fs_mkdir))

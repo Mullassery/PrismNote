@@ -40,7 +40,9 @@ export default function SchemaExplorer({ onSelectTable }: SchemaExplorerProps) {
       }
     }
     loadConnections()
-  }, [schemaCache])
+    // Once: the cache changes with every table it loads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const toggleConnection = (connId: string, dbType: string) => {
     const newExpanded = new Set(expandedConnections)

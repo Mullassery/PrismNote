@@ -2,7 +2,6 @@ import { notebookUrl } from '../lib/ipynb'
 import Editor, { DiffEditor } from '@monaco-editor/react'
 import type { Monaco } from '@monaco-editor/react'
 import type { editor as MonacoEditorNS } from 'monaco-editor'
-import axios from 'axios'
 import { useSelector } from 'react-redux'
 import { isCellRunning } from '../store/notebookSelectors'
 import type { RootState } from '../store/store'
@@ -12,15 +11,16 @@ import { Play, Trash2, Sparkles, Wand2, Check, X, Loader2, Square, ChevronDown, 
 import Output from './Output'
 import LanguageSelector from './LanguageSelector'
 import { useNotebookStore } from '../hooks/useNotebookRedux'
-import { aiEdit, aiFix, aiExplain } from '../api/ai'
+import { aiEdit, aiFix, aiExplain, aiSql } from '../api/ai'
 import { interruptKernel } from '../api/kernel'
 import { subscribeCellStream } from '../api/stream'
-import { registerOllamaCompletions, registerSqlCompletions } from '../api/autocomplete'
+import { linkModelToCell, registerOllamaCompletions, registerSqlCompletions } from '../api/autocomplete'
 import { registerPythonFormatter } from '../api/format'
+import { apiErrorMessage } from '../lib/errors'
 import { parseTraceback } from '../lib/pyerror'
 import { getMonacoMode, type CellLanguage } from '../lib/languages'
 import SqlConnectionPicker from './SqlConnectionPicker'
-import type { Cell as CellData, CellOutput } from '../types/notebook'
+import { errorFromOutputs, type Cell as CellData } from '../types/notebook'
 
 interface CellProps {
   cell: CellData
@@ -28,32 +28,6 @@ interface CellProps {
 }
 
 const isDark = () => document.documentElement.classList.contains('dark')
-
-/** Extract a user-facing message from an AI-endpoint failure: prefer the
- * backend's structured `suggestion` field (axios error response body), fall
- * back to the error's own message. */
-function aiErrorMessage(e: unknown): string {
-  if (axios.isAxiosError(e)) {
-    const data = e.response?.data as { suggestion?: string } | undefined
-    if (data?.suggestion) return data.suggestion
-    return e.message || 'AI request failed'
-  }
-  if (e instanceof Error) return e.message
-  return 'AI request failed'
-}
-
-/** Pull a human-readable error string out of a cell's outputs, if any. */
-function errorFromOutputs(outputs: CellOutput[]): string | null {
-  for (const o of outputs ?? []) {
-    if (o?.output_type === 'error') {
-      if (Array.isArray(o.traceback) && o.traceback.length) return o.traceback.join('\n')
-      if (o.ename || o.evalue) return `${o.ename ?? ''}: ${o.evalue ?? ''}`.trim()
-      if (Array.isArray(o.text)) return o.text.join('')
-      if (typeof o.text === 'string') return o.text
-    }
-  }
-  return null
-}
 
 function CellInner({ cell, cellIndex }: CellProps) {
   const [isEditing, setIsEditing] = useState(!cell.source.length)
@@ -160,10 +134,16 @@ function CellInner({ cell, cellIndex }: CellProps) {
     setAiBusy(true)
     setAiError(null)
     try {
-      const next = await aiEdit(sourceText, instruction, notebookContext())
+      const next = language === 'sql'
+        ? await aiSql(
+            sourceText.trim() ? `${instruction}\n\nChange this query:\n${sourceText}` : instruction,
+            cell.sqlConnection,
+            currentNotebook?.id
+          )
+        : await aiEdit(sourceText, instruction, notebookContext(), language)
       setProposal(next)
     } catch (e: unknown) {
-      setAiError(aiErrorMessage(e))
+      setAiError(apiErrorMessage(e, 'AI request failed'))
     } finally {
       setAiBusy(false)
     }
@@ -175,10 +155,10 @@ function CellInner({ cell, cellIndex }: CellProps) {
     setAiBusy(true)
     setAiError(null)
     try {
-      const next = await aiFix(sourceText, cellError)
+      const next = await aiFix(sourceText, cellError, language)
       setProposal(next)
     } catch (e: unknown) {
-      setAiError(aiErrorMessage(e))
+      setAiError(apiErrorMessage(e, 'AI request failed'))
     } finally {
       setAiBusy(false)
     }
@@ -190,9 +170,9 @@ function CellInner({ cell, cellIndex }: CellProps) {
     setAiError(null)
     setExplanation(null)
     try {
-      setExplanation(await aiExplain(sourceText))
+      setExplanation(await aiExplain(sourceText, language))
     } catch (e: unknown) {
-      setAiError(aiErrorMessage(e))
+      setAiError(apiErrorMessage(e, 'AI request failed'))
     } finally {
       setAiBusy(false)
     }
@@ -234,13 +214,15 @@ function CellInner({ cell, cellIndex }: CellProps) {
     // Refs are always current, so the commands never close over stale functions.
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyK, () => openAiRef.current())
     editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.Enter, () => handleRunRef.current())
+    const model = editor.getModel()
+    if (model) linkModelToCell(model, cell.id)
     registerOllamaCompletions(monaco)
     registerSqlCompletions(monaco)
     registerPythonFormatter(monaco)
     editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () =>
       editor.getAction('editor.action.formatDocument')?.run(),
     )
-  }, [])
+  }, [cell.id])
 
   return (
     <div className="pn-solid-bg rounded-lg border pn-bd overflow-hidden">

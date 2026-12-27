@@ -80,6 +80,24 @@ export function cellSourceText(source: string[] | string | undefined | null): st
   return source ?? ''
 }
 
+/** Pull a human-readable error string out of a cell's outputs, if any. */
+export function errorFromOutputs(outputs: CellOutput[]): string | null {
+  for (const o of outputs ?? []) {
+    if (o?.output_type === 'error') {
+      if (Array.isArray(o.traceback) && o.traceback.length) return o.traceback.join('\n')
+      if (o.ename || o.evalue) return `${o.ename ?? ''}: ${o.evalue ?? ''}`.trim()
+      if (Array.isArray(o.text)) return o.text.join('')
+      if (typeof o.text === 'string') return o.text
+    }
+  }
+  return null
+}
+
+/** The opposite of `cellSourceText`: text as the line-chunks a cell stores, newlines kept. */
+export function cellSourceLines(text: string): string[] {
+  return text ? text.split(/(?<=\n)/) : []
+}
+
 /** A tabular result (e.g. a pandas DataFrame or SQL query result) delivered
  * via the `application/vnd.prismnote.df+json` MIME type. Cell values are
  * `unknown` because a dataframe column can hold any JSON-serializable type. */

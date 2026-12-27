@@ -2,7 +2,8 @@ import { cellSourceText } from '../types/notebook'
 import { useCallback } from 'react'
 import { useDispatch, useSelector } from 'react-redux'
 import type { AppDispatch } from '../store/store'
-import type { Cell } from '../types/notebook'
+import type { Cell, CellLanguage } from '../types/notebook'
+import { autoSaveOn, defaultCellLanguage } from '../lib/preferences'
 import { store } from '../store/store'
 import { apiErrorMessage } from '../lib/errors'
 import {
@@ -56,6 +57,36 @@ export async function saveCurrentNotebook(): Promise<boolean> {
   } catch (e) {
     alert(`"${notebook.name}" was NOT saved.\n\n${apiErrorMessage(e, 'Could not reach the server')}`)
     return false
+  }
+}
+
+/** Save open notebooks a moment after each change, if turned on in Settings.
+ * A failure is not shown: the notebook stays marked as unsaved, and the next
+ * change tries again. Returns a function that stops it. */
+export function startAutoSave(delay = 2000): () => void {
+  // One per notebook, so that switching away does not cancel a save.
+  const timers = new Map<string, ReturnType<typeof setTimeout>>()
+  let last = getNotebookState().currentNotebook
+  const stop = store.subscribe(() => {
+    const now = getNotebookState().currentNotebook
+    if (now === last) return
+    last = now
+    if (!now || !autoSaveOn() || !hasUnsavedChanges(store.getState(), now.id)) return
+    const { id } = now
+    clearTimeout(timers.get(id))
+    timers.set(
+      id,
+      setTimeout(() => {
+        timers.delete(id)
+        const { currentNotebook, notebooks } = getNotebookState()
+        const latest = currentNotebook?.id === id ? currentNotebook : notebooks.find((n) => n.id === id)
+        if (latest && hasUnsavedChanges(store.getState(), id)) void store.dispatch(saveNotebookAction(latest))
+      }, delay)
+    )
+  })
+  return () => {
+    timers.forEach(clearTimeout)
+    stop()
   }
 }
 
@@ -178,7 +209,8 @@ export function useNotebookStore() {
     createNotebook,
     deleteNotebook,
     setCurrentNotebook,
-    addCell: (type: 'code' | 'markdown', index?: number) => dispatch(addCell({ type, index })),
+    addCell: (type: 'code' | 'markdown', index?: number, language?: CellLanguage) =>
+      dispatch(addCell({ type, index, language: type === 'code' ? (language ?? defaultCellLanguage()) : undefined })),
     updateCell: (index: number, updates: Partial<Cell>) => dispatch(updateCell({ index, updates })),
     deleteCell: (index: number) => dispatch(deleteCell(index)),
     setSelectedCell: (index: number | null) => dispatch(setSelectedCell(index)),
