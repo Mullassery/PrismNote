@@ -21,9 +21,10 @@ jobs:
     name: ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             asset: prismnote-macos-arm64
           - os: macos-15-intel
             asset: prismnote-macos-intel
