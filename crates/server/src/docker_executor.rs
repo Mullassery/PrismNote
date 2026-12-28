@@ -383,7 +383,22 @@ impl DockerExecutor {
                 // daemon. Kill the container explicitly by name; `--rm`
                 // then removes it once it stops. Best-effort: ignore
                 // failures from an already-gone container.
-                let _ = self.run(&["kill", &name]).await;
+                //
+                // On a slow daemon the container may not exist yet, so the
+                // kill finds nothing and the code would later start with no
+                // time limit. Keep trying in the background until it lands.
+                if !matches!(self.run(&["kill", &name]).await, Ok((0, _, _))) {
+                    let docker = Self::new(Some(self.docker_host.clone()));
+                    let name = name.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..120 {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            if matches!(docker.run(&["kill", &name]).await, Ok((0, _, _))) {
+                                break;
+                            }
+                        }
+                    });
+                }
                 Ok(ExecutionResult {
                     container_id: name,
                     exit_code: -1,
@@ -930,7 +945,7 @@ mod tests {
         // the daemon observes the process exit, so a single immediate check
         // here raced actual cleanup under concurrent test-suite load. Poll
         // with a bounded timeout instead of asserting on the first sample.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut ps_stdout = String::new();
         loop {
             let (_, stdout, _) = executor
