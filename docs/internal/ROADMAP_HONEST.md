@@ -1,12 +1,12 @@
 # Open problems
 
-Checked against the code on 2026-12-28 (after 1.12.8). What was fixed is in the
+Checked against the code on 2026-12-28 (1.13.0). What was fixed is in the
 [changelog](../../CHANGELOG.md).
 
 ## Security
 
-- **Known vulnerabilities in dependencies.** See
-  [SECURITY.md](../../SECURITY.md#known-vulnerable-dependencies).
+- **`chrono`, used throughout the server, is no longer maintained.** No known
+  vulnerability. See [SECURITY.md](../../SECURITY.md#dependencies).
 - **Accounts do not isolate people.** Anyone who can run a cell can read every file
   PrismNote can.
 - Whether every query PrismNote builds uses parameters has not been audited.

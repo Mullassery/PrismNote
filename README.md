@@ -50,6 +50,17 @@ make build            # creates target/release/prismnote
 
 Use `make build` rather than `cargo build` alone, which leaves out the web interface.
 
+## New in 1.13.0
+
+- **Sign-in with accounts**, if you want it. See [Accounts](#accounts).
+- **Cells in other languages** run in that language. Before, they ran as Python.
+- **SQL from a question**, and an assistant that changes your notebook after you agree to each step.
+- **No made-up results.** Quality scores, previews, the catalog, lineage, dbt and Airflow show real data or say what is missing.
+- **Works offline.** The code editor no longer loads from the internet.
+- **Security updates** for packages with known vulnerabilities.
+
+**When you upgrade:** cells no longer stop after 60 seconds; set `PRISMNOTE_CELL_TIMEOUT` if you want a limit. The `ai` and `openai` extras are gone; nothing used them. The full list is in the [changelog](https://github.com/Mullassery/PrismNote/blob/main/CHANGELOG.md).
+
 ## Features
 
 - **Jupyter-compatible notebooks.** Each notebook has its own Python kernel, variables carry over between cells, and errors show real tracebacks. Files are saved as valid nbformat 4.5.
@@ -95,12 +106,13 @@ Actively developed by a single maintainer. Changes in each version are in the [c
 | dbt, Airflow, Rill | **Partly** | Saved examples of their files and answers | Real dbt, Airflow and Rill projects |
 | SQLite and DuckDB cells | **Well** | Real databases | No known gap |
 | PostgreSQL cells | **Partly** | One round trip on a real server. The test passes without running when there is no server | Permissions, large results |
-| MySQL cells, Docker sandbox | **Partly** | The tests pass without running when there is no server or no Docker | They have not run in CI |
+| MySQL cells | **Partly** | One round trip on real MySQL 8 servers, with and without encryption. The test passes without running when there is no server | Permissions, large results |
+| Docker sandbox | **Partly** | Real containers, including time and memory limits. The tests pass without running when there is no Docker | Windows |
 | Web interface | **Partly** | 44 unit tests, and 69 browser tests without a server in Chromium, Firefox and WebKit | Several people working at once |
 | Python helpers (`security`, `rate_limit`, `sql_validator`) | **Partly** | Unit tests | Not connected to the server. `security` and `middleware` need FastAPI, which `pip install prismnote` does not add |
-| Cloud warehouses, Kubernetes, storage | **No** | Only the shape of requests | Real accounts |
+| Cloud warehouses, Kubernetes, storage | **No** | Only the shape of requests. The Redshift connector also ran a query on a PostgreSQL server | Real accounts |
 | Released binaries | **Partly** | Started and ran a cell on macOS (both processors) and Ubuntu 24.04 (both processors) | Windows: only that it starts |
-| Extras `sql`, `postgres`, `mysql`, `duckdb`, `cloud`, `spark` | **Partly** | pip finds a matching set of versions on Python 3.12 | The cloud and Spark packages in use |
+| Extras `sql`, `postgres`, `mysql`, `duckdb`, `cloud`, `spark` | **Partly** | A matching set of versions exists for Python 3.9 to 3.13 | The cloud and Spark packages in use |
 
 Last checked: 2026-12-28.
 

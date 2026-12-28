@@ -13,6 +13,8 @@ accuracy in this pass).
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-28
+
 ### Added
 - **Accounts.** `PRISMNOTE_REQUIRE_LOGIN=1` makes people sign in, with a password
   or Google (`GOOGLE_CLIENT_ID`). The first account is the administrator, who
@@ -57,6 +59,12 @@ accuracy in this pass).
   stops other websites from using a running PrismNote.
 - Database passwords are not sent to the browser or written into notebooks.
 - GitHub sync refuses unsafe repository addresses.
+- **Dependencies with known vulnerabilities are updated:** 15 reports in the Rust
+  packages and 18 in the npm ones, plus Python version limits that forced
+  vulnerable releases of Starlette and PyArrow. The code editor's own outdated
+  copy of an HTML sanitizer is replaced too.
+- The Docker sandbox's time limit holds when Docker is slow. The code could start
+  after the limit had passed and then run on.
 
 ## [1.12.8] - 2026-12-27
 

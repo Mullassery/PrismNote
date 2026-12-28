@@ -1,6 +1,6 @@
 # Security Policy
 
-Checked against the code on 2026-12-28 (after 1.12.8).
+Checked against the code on 2026-12-28 (1.13.0).
 
 ## Reporting a vulnerability
 
@@ -97,19 +97,20 @@ exist yet.
   manage the secret yourself, set `JWT_SECRET` to a strong, random value
   (e.g. `openssl rand -hex 32`).
 
-### Known-vulnerable dependencies
+### Dependencies
 
-Checked on 2026-12-28 with `npm audit` (in `frontend/`) and `cargo audit`. Both
-report known problems that are not fixed yet:
+Checked on 2026-12-28. `npm audit` (in `frontend/`) and `cargo audit` report no
+known vulnerabilities. PyPI lists none for the newest versions the Python extras
+and `requirements-lock.txt` allow.
 
-- **npm: 7 in packages the app ships with** (4 high, 3 moderate): `axios`,
-  `parse5` and `semver` have compatible fixes; `dompurify`, used by the code
-  editor, has none without changing the editor's version. 11 more are in
-  development tools only.
-- **Rust: 15 in five crates.** `rustls` 0.21 and `rustls-webpki` 0.101 come from
-  the Azure Synapse client, `rsa` from the MySQL client and Google sign-in, and
-  `libsqlite3-sys` from the SQLite client. `zip`, with the most serious ones, is
-  used only while building, to unpack DuckDB's source.
+- **`npm audit` cannot see everything.** Monaco, the code editor, carries its own
+  copy of the DOMPurify HTML sanitizer. The build replaces it with the patched
+  npm package (`patchedMonacoSanitizer` in `frontend/vite.config.ts`).
+- `cargo audit` warns that the date library `chrono` is no longer maintained. It
+  has no known vulnerability.
+- DuckDB is held on 1.x; version 2 is a major change.
+- On Python 3.9 the `dev` extra still installs a Starlette with known problems,
+  because no fixed release supports 3.9. Only the tests use it.
 
 ## Compliance
 

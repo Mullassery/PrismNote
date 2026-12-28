@@ -130,7 +130,7 @@ pub async fn query_logs(
             Option<String>,
             Option<String>,
         ),
-    >(&query)
+    >(sqlx::AssertSqlSafe(query)) // fixed text; values are bound below
     .bind(user_id)
     .bind(action)
     .bind(resource_type)
@@ -158,7 +158,7 @@ pub async fn query_logs(
         .collect();
 
     // Fetch total count
-    let count_row = sqlx::query_as::<_, (i64,)>(&count_query)
+    let count_row = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(count_query))
         .bind(user_id)
         .bind(action)
         .bind(resource_type)

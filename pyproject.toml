@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prismnote"
-version = "1.12.8"
+version = "1.13.0"
 description = "Data science notebook with support for 15+ programming languages, SQL execution across 9+ databases, multi-terminal splits, and intelligent code assistance."
 readme = "README.md"
 license = "Apache-2.0"
@@ -79,8 +79,9 @@ dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "pydantic>=2.0,<3.0",
-    "fastapi>=0.100.0,<1.0",
-    "starlette>=0.27.0,<1.0",
+    "fastapi>=0.109.1,<1.0",
+    "starlette>=1.3.1,<2.0; python_version >= '3.10'",
+    "starlette>=0.27.0,<1.0; python_version < '3.10'",  # no fixed release for 3.9
     "httpx>=0.24.0,<1.0",
     "ruff>=0.5.0",
 ]
@@ -93,19 +94,20 @@ preview = ["mudfish>=0.2.3"]
 
 # Database drivers for SQL cells and saved connections, all with permissive
 # licenses. Lower bounds only: cells run in your own Python, where other
-# packages have a say in the versions too.
-sql = ["duckdb>=0.9", "pg8000>=1.30", "pymysql>=1.0", "pandas>=1.5"]  # MIT / BSD / MIT / BSD
-postgres = ["pg8000>=1.30", "pandas>=1.5"]
-mysql = ["pymysql>=1.0", "pandas>=1.5"]
-duckdb = ["duckdb>=0.9", "pandas>=1.5"]
+# packages have a say in the versions too. The bounds are the first releases
+# without known vulnerabilities (checked 2026-12-28).
+sql = ["duckdb>=1.1", "pg8000>=1.31.5", "pymysql>=1.1.1", "pandas>=1.5"]  # MIT / BSD / MIT / BSD
+postgres = ["pg8000>=1.31.5", "pandas>=1.5"]
+mysql = ["pymysql>=1.1.1", "pandas>=1.5"]
+duckdb = ["duckdb>=1.1", "pandas>=1.5"]
 
 # Cloud warehouses: the official open-source clients (Apache-2.0 / MIT).
 # Presto and Azure Synapse are not included; PrismNote says what to install.
 cloud = [
-    "snowflake-connector-python[pandas]>=3.0",
+    "snowflake-connector-python[pandas]>=4.8.1",
     "google-cloud-bigquery>=3.0",
     "db-dtypes>=1.0",  # BigQuery to pandas
-    "redshift_connector>=2.0",
+    "redshift_connector>=2.1.14",
     "databricks-sql-connector>=3.0",
     "pyathena>=3.0",
     "trino>=0.328",
@@ -113,7 +115,7 @@ cloud = [
 ]
 
 # Spark cells. Spark also needs Java.
-spark = ["pyspark>=3.4", "pyarrow>=10"]
+spark = ["pyspark>=3.5.8", "pyarrow>=17"]
 
 [project.urls]
 Homepage = "https://github.com/Mullassery/PrismNote"
