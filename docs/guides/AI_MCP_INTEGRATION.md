@@ -1,5 +1,8 @@
 # AI & MCP Integration System
 
+> **Mostly a plan.** MCP is not part of the app. The AI features that exist are in
+> [Getting started](./GETTING_STARTED.md#ai-help).
+
 **Version:** 1.0  
 **Date:** 2026-07-28  
 **Status:** Architecture complete, API integration in development

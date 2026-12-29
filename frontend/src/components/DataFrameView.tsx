@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Table2, BarChart3, LineChart } from 'lucide-react'
 import type { DataFrame as DF } from '../types/notebook'
+import HtmlOutput from './HtmlOutput'
 
 type View = 'table' | 'bar' | 'line'
 
@@ -51,7 +52,7 @@ export default function DataFrameView({ df, html }: { df: DF; html?: string }) {
 
       {view === 'table' ? (
         html ? (
-          <div className="viz-container p-2 overflow-auto max-h-80 text-gray-300" dangerouslySetInnerHTML={{ __html: html }} />
+          <HtmlOutput html={html} className="p-2 overflow-auto max-h-80 text-gray-300" />
         ) : (
           <FallbackTable cols={cols} data={df.data} />
         )

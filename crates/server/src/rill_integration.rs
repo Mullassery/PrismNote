@@ -136,151 +136,160 @@ pub struct RillConfig {
     pub default_refresh_interval: i32,   // seconds
 }
 
-pub struct RillProjectManager {
-    projects: HashMap<String, RillProject>,
-    config: RillConfig,
+/// A name Rill accepts for a file, table or column alias.
+pub fn slug(name: &str) -> String {
+    let kept: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let kept = kept.trim_matches('_');
+    if kept.is_empty() {
+        "untitled".to_string()
+    } else {
+        kept.to_string()
+    }
 }
 
-impl RillProjectManager {
-    pub fn new(config: RillConfig) -> Self {
-        RillProjectManager {
-            projects: HashMap::new(),
-            config,
-        }
+/// Quoted for YAML: a JSON string is a valid YAML one.
+fn quoted(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
+}
+
+fn expression(measure: &MeasureConfig) -> String {
+    let column = format!("\"{}\"", measure.column.replace('"', "\"\""));
+    match measure.aggregation {
+        AggregationType::Count if measure.column.is_empty() => "COUNT(*)".to_string(),
+        AggregationType::Count => format!("COUNT({column})"),
+        AggregationType::Distinct => format!("COUNT(DISTINCT {column})"),
+        AggregationType::Sum => format!("SUM({column})"),
+        AggregationType::Avg => format!("AVG({column})"),
+        AggregationType::Min => format!("MIN({column})"),
+        AggregationType::Max => format!("MAX({column})"),
+        AggregationType::Stddev => format!("STDDEV({column})"),
+        AggregationType::Variance => format!("VARIANCE({column})"),
     }
+}
 
-    pub fn create_project(&mut self, notebook_id: &str, name: &str) -> RillProject {
-        let project_id = Uuid::new_v4().to_string();
-        let project = RillProject {
-            project_id: project_id.clone(),
-            notebook_id: notebook_id.to_string(),
-            name: name.to_string(),
-            description: None,
-            rill_repo_url: None,
-            dashboards: Vec::new(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        self.projects.insert(project_id, project.clone());
-        project
-    }
-
-    pub fn add_dashboard(&mut self, project_id: &str, dashboard: RillDashboard) -> bool {
-        if let Some(project) = self.projects.get_mut(project_id) {
-            project.dashboards.push(dashboard);
-            project.updated_at = Utc::now();
-            true
+/// The files of a Rill project: for each dashboard a model over its data, the
+/// measures and dimensions its tiles use, and an explore page.
+pub fn project_files(project: &RillProject) -> std::collections::BTreeMap<String, String> {
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(
+        "rill.yaml".to_string(),
+        format!(
+            "compiler: rillv1\ndisplay_name: {}\n",
+            quoted(&project.name)
+        ),
+    );
+    for dashboard in &project.dashboards {
+        let name = slug(&dashboard.name);
+        // A path is read as it is; a DataFrame has to be saved to a file first.
+        let source = &dashboard.source_data;
+        let path = if source.contains(['/', '.']) {
+            source.clone()
         } else {
-            false
-        }
-    }
+            format!("data/{source}.parquet")
+        };
+        files.insert(
+            format!("models/{name}.sql"),
+            format!(
+                "-- From a DataFrame: {}.to_parquet(\"data/{}.parquet\")\nSELECT * FROM '{}'\n",
+                slug(source),
+                slug(source),
+                path.replace('\'', "''")
+            ),
+        );
 
-    pub fn add_tile(&mut self, project_id: &str, dashboard_id: &str, tile: RillTile) -> bool {
-        if let Some(project) = self.projects.get_mut(project_id) {
-            if let Some(dashboard) = project
-                .dashboards
-                .iter_mut()
-                .find(|d| d.dashboard_id == dashboard_id)
-            {
-                dashboard.tiles.push(tile);
-                project.updated_at = Utc::now();
-                return true;
+        let mut dimensions: Vec<&String> = vec![];
+        let mut measures: Vec<(String, &MeasureConfig)> = vec![];
+        for tile in &dashboard.tiles {
+            for dimension in &tile.dimensions {
+                if !dimensions.contains(&dimension) {
+                    dimensions.push(dimension);
+                }
+            }
+            for measure in &tile.measures {
+                let id = slug(&measure.name);
+                if !measures.iter().any(|(known, _)| *known == id) {
+                    measures.push((id, measure));
+                }
             }
         }
-        false
-    }
-
-    pub fn get_project(&self, project_id: &str) -> Option<RillProject> {
-        self.projects.get(project_id).cloned()
-    }
-
-    pub fn list_projects_by_notebook(&self, notebook_id: &str) -> Vec<RillProject> {
-        self.projects
-            .values()
-            .filter(|p| p.notebook_id == notebook_id)
-            .cloned()
-            .collect()
-    }
-
-    pub fn generate_rill_config(&self, project: &RillProject) -> String {
-        // Generate YAML config for Rill Data project
-        let mut config = String::from("# Rill Data Project Configuration\n");
-        config.push_str(&format!("project_name: {}\n", project.name));
-        config.push_str(&format!(
-            "# Auto-generated for notebook: {}\n",
-            project.notebook_id
-        ));
-        config.push_str("version: 1\n\n");
-
-        config.push_str("sources:\n");
-        for dashboard in &project.dashboards {
-            config.push_str(&format!("  - name: {}\n", dashboard.source_data));
-            config.push_str(&format!(
-                "    sql: \"SELECT * FROM {}\"\n",
-                dashboard.source_data
+        let mut view = format!(
+            "version: 1\ntype: metrics_view\ndisplay_name: {}\nmodel: {name}\n",
+            quoted(&dashboard.title)
+        );
+        if !dimensions.is_empty() {
+            view.push_str("dimensions:\n");
+        }
+        for column in dimensions {
+            view.push_str(&format!(
+                "  - name: {}\n    display_name: {}\n    column: {}\n",
+                slug(column),
+                quoted(column),
+                quoted(column)
             ));
         }
-
-        config.push_str("\ndashboards:\n");
-        for dashboard in &project.dashboards {
-            config.push_str(&format!("  - name: {}\n", dashboard.dashboard_id));
-            config.push_str(&format!("    title: \"{}\"\n", dashboard.title));
-            if let Some(desc) = &dashboard.description {
-                config.push_str(&format!("    description: \"{}\"\n", desc));
-            }
+        // Rill needs at least one measure.
+        view.push_str("measures:\n");
+        if measures.is_empty() {
+            view.push_str("  - name: total_rows\n    expression: COUNT(*)\n");
         }
-
-        config
+        for (id, measure) in measures {
+            view.push_str(&format!(
+                "  - name: {id}\n    display_name: {}\n    expression: {}\n",
+                quoted(&measure.name),
+                quoted(&expression(measure))
+            ));
+        }
+        files.insert(format!("metrics/{name}_metrics.yaml"), view);
+        files.insert(
+            format!("dashboards/{name}.yaml"),
+            format!(
+                "type: explore\ndisplay_name: {}\nmetrics_view: {name}_metrics\ndimensions: '*'\nmeasures: '*'\n",
+                quoted(&dashboard.title)
+            ),
+        );
     }
-
-    pub fn export_to_rill_format(&self, project: &RillProject) -> serde_json::Value {
-        serde_json::json!({
-            "project": {
-                "name": project.name,
-                "description": project.description,
-                "dashboards": project.dashboards.iter().map(|d| {
-                    serde_json::json!({
-                        "id": d.dashboard_id,
-                        "name": d.name,
-                        "title": d.title,
-                        "source": d.source_data,
-                        "tiles": d.tiles.iter().map(|t| {
-                            serde_json::json!({
-                                "id": t.tile_id,
-                                "title": t.title,
-                                "visualization": format!("{:?}", t.visualization_type).to_lowercase(),
-                                "dimensions": t.dimensions,
-                                "measures": t.measures.iter().map(|m| {
-                                    serde_json::json!({
-                                        "name": m.name,
-                                        "column": m.column,
-                                        "aggregation": format!("{:?}", m.aggregation).to_uppercase()
-                                    })
-                                }).collect::<Vec<_>>(),
-                                "position": {
-                                    "x": t.position.x,
-                                    "y": t.position.y,
-                                    "width": t.position.width,
-                                    "height": t.position.height
-                                }
-                            })
-                        }).collect::<Vec<_>>()
-                    })
-                }).collect::<Vec<_>>()
-            }
-        })
-    }
+    files
 }
 
-impl Default for RillConfig {
-    fn default() -> Self {
-        RillConfig {
-            enabled: true,
-            rill_local_path: None,
-            rill_server_url: None,
-            auto_generate_dashboards: true,
-            default_refresh_interval: 300, // 5 minutes
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_export_has_every_file_and_quotes_what_users_typed() {
+        let project: RillProject = serde_json::from_value(serde_json::json!({
+            "project_id": "p", "notebook_id": "n", "name": "My: project",
+            "created_at": Utc::now(), "updated_at": Utc::now(),
+            "dashboards": [{
+                "dashboard_id": "d", "name": "Sales by region", "title": "Say \"hi\"",
+                "source_data": "sales", "filters": [], "is_public": false, "created_at": Utc::now(),
+                "tiles": [{
+                    "tile_id": "t", "title": "x", "visualization_type": "bar_chart",
+                    "dimensions": ["region"], "filters": [],
+                    "measures": [{"name": "Total", "column": "amount", "aggregation": "SUM"}],
+                    "position": {"x": 0, "y": 0, "width": 6, "height": 4}
+                }]
+            }]
+        }))
+        .unwrap();
+        let files = project_files(&project);
+        assert_eq!(
+            files.keys().collect::<Vec<_>>(),
+            [
+                "dashboards/sales_by_region.yaml",
+                "metrics/sales_by_region_metrics.yaml",
+                "models/sales_by_region.sql",
+                "rill.yaml"
+            ]
+        );
+        assert!(files["rill.yaml"].contains(r#""My: project""#));
+        assert!(files["models/sales_by_region.sql"].contains("FROM 'data/sales.parquet'"));
+        let metrics = &files["metrics/sales_by_region_metrics.yaml"];
+        assert!(metrics.contains(r#"expression: "SUM(\"amount\")""#));
+        assert!(metrics.contains(r#"display_name: "Say \"hi\"""#));
     }
 }

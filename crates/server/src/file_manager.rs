@@ -1,42 +1,36 @@
-use chrono::Utc;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
 use tokio::fs;
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct FileMetadata {
     pub id: String,
     pub notebook_id: String,
     pub filename: String,
     pub size_bytes: u64,
-    pub mime_type: String,
-    pub uploaded_by: String,
     pub uploaded_at: String,
-    pub file_path: String,
+    /// Where the file is, for reading it from a cell.
+    pub path: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct UploadProgress {
-    pub upload_id: String,
-    pub filename: String,
-    pub bytes_uploaded: u64,
-    pub total_bytes: u64,
-    pub percentage: f32,
-    pub status: String,
-}
-
+/// Files kept with a notebook, as `files/<notebook>/<id>_<name>`.
 pub struct FileManager {
     pub base_dir: PathBuf,
-    pub max_file_size: u64,
 }
 
 impl FileManager {
     pub fn new(base_dir: PathBuf) -> Self {
-        Self {
-            base_dir,
-            max_file_size: 500 * 1024 * 1024, // 500MB default
+        Self { base_dir }
+    }
+
+    fn folder(&self, notebook_id: &str) -> Result<PathBuf, String> {
+        // One plain name, so that it cannot lead to another folder.
+        if single_name(notebook_id) {
+            Ok(self.base_dir.join("files").join(notebook_id))
+        } else {
+            Err("Invalid notebook id".to_string())
         }
     }
 
@@ -44,293 +38,105 @@ impl FileManager {
         &self,
         notebook_id: &str,
         filename: &str,
-        content: Vec<u8>,
-        mime_type: String,
-        user_id: String,
+        content: &[u8],
     ) -> Result<FileMetadata, String> {
-        // Validate file size
-        if content.len() as u64 > self.max_file_size {
-            return Err(format!(
-                "File size {} exceeds maximum {}",
-                content.len(),
-                self.max_file_size
-            ));
+        if !single_name(filename) || filename.len() > 200 {
+            return Err("Invalid file name".to_string());
         }
-
-        // Create notebook-specific directory
-        let notebook_dir = self.base_dir.join("files").join(notebook_id);
-        fs::create_dir_all(&notebook_dir)
+        let folder = self.folder(notebook_id)?;
+        fs::create_dir_all(&folder)
             .await
             .map_err(|e| e.to_string())?;
-
-        // Generate unique filename
-        let file_id = Uuid::new_v4().to_string();
-        let file_extension = filename.split('.').last().unwrap_or("");
-        let safe_filename = format!("{}_{}", file_id, filename);
-        let file_path = notebook_dir.join(&safe_filename);
-
-        // Write file
-        fs::write(&file_path, &content)
+        let path = folder.join(format!("{}_{filename}", Uuid::new_v4()));
+        fs::write(&path, content).await.map_err(|e| e.to_string())?;
+        describe(notebook_id, &path)
             .await
-            .map_err(|e| e.to_string())?;
-
-        Ok(FileMetadata {
-            id: file_id,
-            notebook_id: notebook_id.to_string(),
-            filename: filename.to_string(),
-            size_bytes: content.len() as u64,
-            mime_type,
-            uploaded_by: user_id,
-            uploaded_at: Utc::now().to_rfc3339(),
-            file_path: safe_filename,
-        })
+            .ok_or_else(|| "The file was not saved".to_string())
     }
 
-    pub async fn download_file(&self, notebook_id: &str, file_id: &str) -> Result<Vec<u8>, String> {
-        let notebook_dir = self.base_dir.join("files").join(notebook_id);
+    async fn find(&self, notebook_id: &str, file_id: &str) -> Result<FileMetadata, String> {
+        let files = self.list_files(notebook_id).await?;
+        files
+            .into_iter()
+            .find(|f| f.id == file_id)
+            .ok_or_else(|| "File not found".to_string())
+    }
 
-        // Find file with matching ID
-        let mut entries = fs::read_dir(&notebook_dir)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
-            let filename = entry.file_name();
-            if filename
-                .to_string_lossy()
-                .starts_with(&format!("{}_", file_id))
-            {
-                let content = fs::read(entry.path()).await.map_err(|e| e.to_string())?;
-                return Ok(content);
-            }
-        }
-
-        Err("File not found".to_string())
+    /// The file's name and content.
+    pub async fn download_file(
+        &self,
+        notebook_id: &str,
+        file_id: &str,
+    ) -> Result<(String, Vec<u8>), String> {
+        let file = self.find(notebook_id, file_id).await?;
+        let content = fs::read(&file.path).await.map_err(|e| e.to_string())?;
+        Ok((file.filename, content))
     }
 
     pub async fn delete_file(&self, notebook_id: &str, file_id: &str) -> Result<(), String> {
-        let notebook_dir = self.base_dir.join("files").join(notebook_id);
-
-        let mut entries = fs::read_dir(&notebook_dir)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
-            let filename = entry.file_name();
-            if filename
-                .to_string_lossy()
-                .starts_with(&format!("{}_", file_id))
-            {
-                fs::remove_file(entry.path())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Ok(());
-            }
-        }
-
-        Err("File not found".to_string())
+        let file = self.find(notebook_id, file_id).await?;
+        fs::remove_file(&file.path).await.map_err(|e| e.to_string())
     }
 
     pub async fn list_files(&self, notebook_id: &str) -> Result<Vec<FileMetadata>, String> {
-        let notebook_dir = self.base_dir.join("files").join(notebook_id);
-
-        if !notebook_dir.exists() {
+        let folder = self.folder(notebook_id)?;
+        if !folder.exists() {
             return Ok(Vec::new());
         }
-
         let mut files = Vec::new();
-        let mut entries = fs::read_dir(&notebook_dir)
-            .await
-            .map_err(|e| e.to_string())?;
-
+        let mut entries = fs::read_dir(&folder).await.map_err(|e| e.to_string())?;
         while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
-            if let Ok(metadata) = entry.metadata().await {
-                let filename = entry.file_name();
-                files.push(FileMetadata {
-                    id: filename
-                        .to_string_lossy()
-                        .split('_')
-                        .next()
-                        .unwrap_or("")
-                        .to_string(),
-                    notebook_id: notebook_id.to_string(),
-                    filename: filename.to_string_lossy().to_string(),
-                    size_bytes: metadata.len(),
-                    mime_type: "application/octet-stream".to_string(),
-                    uploaded_by: "unknown".to_string(),
-                    uploaded_at: Utc::now().to_rfc3339(),
-                    file_path: filename.to_string_lossy().to_string(),
-                });
-            }
+            files.extend(describe(notebook_id, &entry.path()).await);
         }
-
+        files.sort_by(|a, b| a.uploaded_at.cmp(&b.uploaded_at));
         Ok(files)
     }
 }
 
-// Cloud Storage Integration
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CloudStorageMount {
-    pub id: String,
-    pub provider: String, // s3, gcs, azure, gdrive
-    pub bucket_or_path: String,
-    pub mount_point: String,
-    pub credentials: HashMap<String, String>,
-    pub mounted_at: String,
-    pub status: String, // active, inactive, error
+fn single_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0', ':'])
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CloudStorageMountRequest {
-    pub provider: String,
-    pub bucket_or_path: String,
-    pub mount_point: String,
-    pub access_key: Option<String>,
-    pub secret_key: Option<String>,
-    pub project_id: Option<String>,
-    pub credentials_json: Option<String>,
+async fn describe(notebook_id: &str, path: &Path) -> Option<FileMetadata> {
+    let stored = path.file_name()?.to_string_lossy().to_string();
+    let (id, filename) = stored.split_once('_')?;
+    let about = fs::metadata(path).await.ok()?;
+    let uploaded: DateTime<Utc> = about.modified().ok()?.into();
+    Some(FileMetadata {
+        id: id.to_string(),
+        notebook_id: notebook_id.to_string(),
+        filename: filename.to_string(),
+        size_bytes: about.len(),
+        uploaded_at: uploaded.to_rfc3339(),
+        path: path.to_string_lossy().to_string(),
+    })
 }
 
-pub struct CloudStorageManager {
-    config_dir: PathBuf,
-    mounts: HashMap<String, CloudStorageMount>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl CloudStorageManager {
-    pub fn new(config_dir: PathBuf) -> Self {
-        Self {
-            config_dir,
-            mounts: HashMap::new(),
-        }
-    }
-
-    pub async fn mount_cloud_storage(
-        &mut self,
-        request: CloudStorageMountRequest,
-    ) -> Result<CloudStorageMount, String> {
-        // Validate provider
-        let valid_providers = vec!["s3", "gcs", "azure", "gdrive"];
-        if !valid_providers.contains(&request.provider.as_str()) {
-            return Err(format!(
-                "Invalid provider '{}'. Must be one of: {}",
-                request.provider,
-                valid_providers.join(", ")
-            ));
-        }
-
-        // Create mount configuration
-        let mount_id = Uuid::new_v4().to_string();
-        let mut credentials = HashMap::new();
-
-        // Store credentials securely (in production, use vault)
-        match request.provider.as_str() {
-            "s3" => {
-                if let Some(key) = request.access_key {
-                    credentials.insert("access_key".to_string(), key);
-                }
-                if let Some(secret) = request.secret_key {
-                    credentials.insert("secret_key".to_string(), secret);
-                }
-            }
-            "gcs" => {
-                if let Some(creds) = request.credentials_json {
-                    credentials.insert("credentials".to_string(), creds);
-                }
-                if let Some(project) = request.project_id {
-                    credentials.insert("project_id".to_string(), project);
-                }
-            }
-            "azure" => {
-                if let Some(key) = request.access_key {
-                    credentials.insert("account_key".to_string(), key);
-                }
-                if let Some(secret) = request.secret_key {
-                    credentials.insert("sas_token".to_string(), secret);
-                }
-            }
-            "gdrive" => {
-                if let Some(creds) = request.credentials_json {
-                    credentials.insert("credentials".to_string(), creds);
-                }
-            }
-            _ => {}
-        }
-
-        let mount = CloudStorageMount {
-            id: mount_id.clone(),
-            provider: request.provider,
-            bucket_or_path: request.bucket_or_path,
-            mount_point: request.mount_point,
-            credentials,
-            mounted_at: Utc::now().to_rfc3339(),
-            status: "active".to_string(),
-        };
-
-        // Persist mount configuration
-        self.save_mount(&mount).await?;
-        self.mounts.insert(mount_id, mount.clone());
-
-        Ok(mount)
-    }
-
-    pub async fn list_mounts(&self) -> Result<Vec<CloudStorageMount>, String> {
-        Ok(self.mounts.values().cloned().collect())
-    }
-
-    pub async fn unmount_storage(&mut self, mount_id: String) -> Result<(), String> {
-        if !self.mounts.contains_key(&mount_id) {
-            return Err("Mount not found".to_string());
-        }
-
-        let config_file = self.config_dir.join(format!("{}.json", mount_id));
-        if config_file.exists() {
-            fs::remove_file(&config_file)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-
-        self.mounts.remove(&mount_id);
-        Ok(())
-    }
-
-    pub async fn get_mount(&self, mount_id: &str) -> Option<CloudStorageMount> {
-        self.mounts.get(mount_id).cloned()
-    }
-
-    async fn save_mount(&self, mount: &CloudStorageMount) -> Result<(), String> {
-        fs::create_dir_all(&self.config_dir)
+    #[tokio::test]
+    async fn a_file_comes_back_as_it_was_sent_and_stays_in_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = FileManager::new(dir.path().to_path_buf());
+        let content = [0u8, 255, 10];
+        let saved = files
+            .upload_file("nb", "my_data.bin", &content)
             .await
-            .map_err(|e| e.to_string())?;
-
-        let config_file = self.config_dir.join(format!("{}.json", mount.id));
-        let config_json = serde_json::to_string_pretty(mount).map_err(|e| e.to_string())?;
-
-        fs::write(&config_file, config_json)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    async fn load_mounts(&mut self) -> Result<(), String> {
-        if !self.config_dir.exists() {
-            return Ok(());
+            .unwrap();
+        assert_eq!(
+            files.list_files("nb").await.unwrap()[0].filename,
+            "my_data.bin"
+        );
+        let got = files.download_file("nb", &saved.id).await.unwrap();
+        assert_eq!(got, ("my_data.bin".to_string(), content.to_vec()));
+        assert!(files.list_files("other").await.unwrap().is_empty());
+        for name in ["../x", "a/b", "..", "", "a\\b"] {
+            assert!(files.upload_file("nb", name, b"").await.is_err(), "{name}");
+            assert!(files.upload_file(name, "x", b"").await.is_err(), "{name}");
         }
-
-        let mut entries = fs::read_dir(&self.config_dir)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
-            if let Ok(metadata) = entry.metadata().await {
-                if metadata.is_file() {
-                    if let Ok(content) = fs::read_to_string(entry.path()).await {
-                        if let Ok(mount) = serde_json::from_str::<CloudStorageMount>(&content) {
-                            self.mounts.insert(mount.id.clone(), mount);
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(())
+        files.delete_file("nb", &saved.id).await.unwrap();
+        assert!(files.download_file("nb", &saved.id).await.is_err());
     }
 }

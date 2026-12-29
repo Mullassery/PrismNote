@@ -1,9 +1,6 @@
 # Security Policy
 
-Current version as of this document: **1.11.0**. This file replaces a stale
-copy (`docs/archive/SECURITY_STALE_v0.4.5_BETA.md`) that described a
-0.4.5-era "no production use, beta" state that no longer reflects the
-current codebase.
+Checked against the code on 2026-12-28 (1.13.0).
 
 ## Reporting a vulnerability
 
@@ -18,7 +15,30 @@ This is a single-maintainer project — there is no dedicated security team
 and no guaranteed response time. Reports will be acknowledged as soon as
 possible.
 
-## Known security-relevant facts (verified 2026-09-19)
+## What PrismNote protects, and what it does not
+
+- **Cells are not sandboxed.** A cell can do anything the account that started
+  PrismNote can do. Don't run notebooks you don't trust.
+- **Opening a notebook does not run its code.** HTML in its outputs may run
+  scripts, but in a sandboxed frame that PrismNote's server refuses. That frame
+  can still load things from the internet.
+- **The server listens on 127.0.0.1 only** and refuses requests under other host
+  names or from other web pages. Hosting it on a network is not supported.
+- **Without `PRISMNOTE_REQUIRE_LOGIN=1` there is no sign-in**: any program or
+  person using the computer can use PrismNote.
+- **With it**, people sign in with a password (stored as a bcrypt hash) or
+  Google. A session lasts 7 days, in a cookie that page scripts cannot read.
+  The app shows people only their own notebooks and those shared with them.
+- **Accounts are not a wall between people who don't trust each other.** Whoever
+  can run a cell can read every file PrismNote can, including other people's
+  notebooks, saved database passwords and AI keys. Databases, scheduled jobs and
+  AI settings are shared on purpose.
+- **AI help sends your code, and table and column names, to the provider you set
+  up.** With Ollama they stay on the computer. Text that looks like a key or
+  password is removed from what the AI tab and assistant send, which catches
+  common forms, not all.
+
+## Details
 
 ### SQL injection defense
 
@@ -35,10 +55,8 @@ database connections and running SQL they typed themselves is the product's
 core function, not an attack. 8 unit tests cover the validator
 (`cargo test query_validator::tests`, all passing as of this pass).
 
-We have not audited whether every execution path (SQLite/DuckDB/Postgres/
-MySQL/cloud-warehouse connectors) actually uses parameterized queries
-end-to-end versus string interpolation. This needs a dedicated audit — see
-`docs/internal/ROADMAP_HONEST.md`.
+SQL that you or the AI write runs as written. Whether every query PrismNote
+builds itself uses parameters has not been audited.
 
 ### Sandboxed code execution
 
@@ -82,18 +100,20 @@ exist yet.
   manage the secret yourself, set `JWT_SECRET` to a strong, random value
   (e.g. `openssl rand -hex 32`).
 
-### Known-vulnerable dependencies (`npm audit` in `frontend/`)
+### Dependencies
 
-Fixed 2026-09-21: `npm audit fix` (no `--force`, no direct/major dependency
-bumps — only transitive patch/minor versions within existing semver
-ranges) resolved 8 of 10 known advisories (`brace-expansion`,
-`browserslist`, `nanoid`, `postcss`, and others pulled in transitively).
-Verified: `frontend/package.json` unexpectedly unchanged, `npm test` still
-114/114, `npm run build` still succeeds.
+Checked on 2026-12-28. `npm audit` (in `frontend/`) and `cargo audit` report no
+known vulnerabilities. PyPI lists none for the newest versions the Python extras
+and `requirements-lock.txt` allow.
 
-2 vulnerabilities remain (1 low, 1 moderate) — `dompurify`, pulled in
-transitively via `monaco-editor`, has no fix available without an upstream
-`monaco-editor` bump. Not fixed in this pass — see `docs/internal/ROADMAP_HONEST.md`.
+- **`npm audit` cannot see everything.** Monaco, the code editor, carries its own
+  copy of the DOMPurify HTML sanitizer. The build replaces it with the patched
+  npm package (`patchedMonacoSanitizer` in `frontend/vite.config.ts`).
+- `cargo audit` warns that the date library `chrono` is no longer maintained. It
+  has no known vulnerability.
+- DuckDB is held on 1.x; version 2 is a major change.
+- On Python 3.9 the `dev` extra still installs a Starlette with known problems,
+  because no fixed release supports 3.9. Only the tests use it.
 
 ## Compliance
 

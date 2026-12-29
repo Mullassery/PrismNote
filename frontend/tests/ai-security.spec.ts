@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test'
 
 test.describe('AI Security & Data Access', () => {
   test('AI tab loads without crashing', async ({ page }) => {
-    await page.goto('http://localhost:5173')
+    await page.goto('/')
     await page.waitForLoadState('networkidle')
 
     // Click AI tab
@@ -69,7 +69,7 @@ print(result)
   })
 
   test('Ollama model detection works', async ({ page }) => {
-    await page.goto('http://localhost:5173')
+    await page.goto('/')
     await page.waitForLoadState('networkidle')
 
     // Wait for Ollama to check
@@ -83,7 +83,7 @@ print(result)
   })
 
   test('AI context shows notebook info without credentials', async ({ page }) => {
-    await page.goto('http://localhost:5173')
+    await page.goto('/')
     await page.waitForLoadState('networkidle')
 
     // Click AI tab
@@ -102,7 +102,7 @@ print(result)
   })
 
   test('AI system prompt includes security guidance', async ({ page }) => {
-    await page.goto('http://localhost:5173')
+    await page.goto('/')
     await page.waitForLoadState('networkidle')
 
     // Click AI tab
@@ -119,7 +119,7 @@ print(result)
   })
 
   test('Settings tab data is not accessible to AI context', async ({ page }) => {
-    await page.goto('http://localhost:5173')
+    await page.goto('/')
     await page.waitForLoadState('networkidle')
 
     // Click Settings button
@@ -149,7 +149,7 @@ print(result)
   })
 
   test('Visible notebook data is included in AI context', async ({ page }) => {
-    await page.goto('http://localhost:5173')
+    await page.goto('/')
     await page.waitForLoadState('networkidle')
 
     // Verify the buildEnvironmentContext structure exists
@@ -163,7 +163,7 @@ print(result)
   })
 
   test('Data Explorer dataset metadata is available to AI', async ({ page }) => {
-    await page.goto('http://localhost:5173')
+    await page.goto('/')
     await page.waitForLoadState('networkidle')
 
     // Verify that Data Explorer data can be used by AI
@@ -175,7 +175,7 @@ print(result)
   })
 
   test('AI model selector works correctly', async ({ page }) => {
-    await page.goto('http://localhost:5173')
+    await page.goto('/')
     await page.waitForLoadState('networkidle')
 
     // Click AI tab
@@ -194,7 +194,7 @@ print(result)
   })
 
   test('No sensitive data in window or local storage for AI', async ({ page }) => {
-    await page.goto('http://localhost:5173')
+    await page.goto('/')
 
     const sensitiveData = await page.evaluate(() => {
       const violations = []
@@ -220,7 +220,7 @@ print(result)
   })
 
   test('AI tab provides helpful error messages without leaking info', async ({ page }) => {
-    await page.goto('http://localhost:5173')
+    await page.goto('/')
     await page.waitForLoadState('networkidle')
 
     // Click AI tab

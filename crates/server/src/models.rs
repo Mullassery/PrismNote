@@ -104,6 +104,12 @@ pub struct ExecuteCellRequest {
     /// not depend on the notebook file on disk or cell-id lookup.
     #[serde(default)]
     pub code: Option<String>,
+    /// Language picked for the cell. Python if absent.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Saved database a SQL cell queries. The notebook's DataFrames if absent.
+    #[serde(default)]
+    pub sql_connection: Option<String>,
 }
 
 #[derive(Serialize)]

@@ -26,6 +26,8 @@ interface BottomPanelProps {
   onHeightChange?: (height: number) => void
   terminalHistory?: { cmd: string; out: string }[]
   onTerminalHistoryChange?: (history: { cmd: string; out: string }[]) => void
+  /** Table for the Lineage tab to start with. */
+  lineageTable?: string | null
 }
 
 export default function BottomPanel({
@@ -38,6 +40,7 @@ export default function BottomPanel({
   onHeightChange,
   terminalHistory: propTerminalHistory,
   onTerminalHistoryChange,
+  lineageTable,
 }: BottomPanelProps) {
   const { currentNotebook } = useNotebookStore()
   // Use passed props if available (from App), otherwise fall back to local state
@@ -50,8 +53,6 @@ export default function BottomPanel({
   const height = propHeight ?? localHeight
   const setHeight = onHeightChange ?? setLocalHeight
 
-  const [selectedTable, setSelectedTable] = useState<string | null>(null)
-  const [selectedColumn, setSelectedColumn] = useState<string | null>(null)
   const dragging = useRef(false)
   const { size: fontSize, inc, dec } = useFontSize('pn-bottom-font', 13)
 
@@ -282,59 +283,7 @@ export default function BottomPanel({
             </div>
           )}
 
-          {tab === 'lineage' && (
-            <div className="flex-1 flex flex-col overflow-hidden">
-              {selectedTable && selectedColumn ? (
-                <LineageViewer
-                  table={selectedTable}
-                  column={selectedColumn}
-                  onClose={() => {
-                    setSelectedTable(null)
-                    setSelectedColumn(null)
-                  }}
-                />
-              ) : (
-                <div className="p-4 pn-text space-y-3 overflow-auto">
-                  <div>
-                    <label className="text-xs pn-faint">Select a datasource to view lineage:</label>
-                    <select
-                      value={selectedTable || ''}
-                      onChange={(e) => {
-                        setSelectedTable(e.target.value || null)
-                        setSelectedColumn(null)
-                      }}
-                      className="w-full mt-1 px-2 py-1 rounded bg-white/5 border pn-bd pn-text text-sm outline-none focus:border-blue-500"
-                    >
-                      <option value="">Choose a table or dataset...</option>
-                      <option value="notebook_output">Notebook Outputs</option>
-                    </select>
-                  </div>
-                  {selectedTable && (
-                    <div>
-                      <label className="text-xs pn-faint">Select a column:</label>
-                      <select
-                        value={selectedColumn || ''}
-                        onChange={(e) => setSelectedColumn(e.target.value || null)}
-                        className="w-full mt-1 px-2 py-1 rounded bg-white/5 border pn-bd pn-text text-sm outline-none focus:border-blue-500"
-                      >
-                        <option value="">Choose a column...</option>
-                        <option value="sample_column_1">Column 1</option>
-                        <option value="sample_column_2">Column 2</option>
-                      </select>
-                    </div>
-                  )}
-                  <div className="text-xs pn-faint pt-4">
-                    <p>Column lineage tracking shows:</p>
-                    <ul className="list-disc list-inside mt-2 space-y-1">
-                      <li>Upstream sources (where data originates)</li>
-                      <li>Transformations applied</li>
-                      <li>Downstream usage</li>
-                    </ul>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
+          {tab === 'lineage' && <LineageViewer notebookId={currentNotebook?.id} table={lineageTable} />}
 
           {tab === 'contents' && (
             <div className="flex-1 overflow-auto">

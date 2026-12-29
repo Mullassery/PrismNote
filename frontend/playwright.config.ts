@@ -1,5 +1,9 @@
 import { defineConfig, devices } from '@playwright/test'
 
+// PrismNote's own port. On Vite's default (5173) the tests would run against
+// whatever other project is already being served there.
+const url = 'http://localhost:5273'
+
 export default defineConfig({
   testDir: './tests',
   fullyParallel: false,
@@ -14,15 +18,15 @@ export default defineConfig({
   timeout: 60000,
   expect: { timeout: 10000 },
   use: {
-    baseURL: 'http://localhost:5173',
+    baseURL: url,
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
   },
 
   webServer: {
-    command: 'npm run dev',
-    url: 'http://localhost:5173',
-    reuseExistingServer: !process.env.CI,
+    command: 'npm run dev -- --port 5273 --strictPort',
+    url,
+    reuseExistingServer: false,
     timeout: 120000,
   },
 

@@ -8,7 +8,7 @@ use super::{CloudQueryResult, CloudWarehouseConnection};
 use anyhow::{anyhow, Context, Result};
 use jsonwebtoken::{encode, EncodingKey, Header};
 use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -33,7 +33,7 @@ fn private_key_pem(conn: &CloudWarehouseConnection) -> Result<&str> {
 /// Snowflake's documented fingerprint: base64(SHA256(DER-encoded
 /// SubjectPublicKeyInfo of the public key)), prefixed "SHA256:".
 fn public_key_fingerprint(private_key_pem: &str) -> Result<String> {
-    let private_key = RsaPrivateKey::from_pkcs8_pem(private_key_pem)
+    let private_key = PrivateKey::from_pkcs8_pem(private_key_pem)
         .context("failed to parse private_key_pem as PKCS8 PEM")?;
     let public_key = private_key.to_public_key();
     let der = public_key
@@ -273,7 +273,7 @@ K+8nfOZgYtilRoVQaaK5boUP\n\
         // corresponding public key derived from the same private key —
         // proves the JWT is genuinely correctly RS256-signed, not just
         // shaped correctly.
-        let private_key = RsaPrivateKey::from_pkcs8_pem(TEST_PRIVATE_KEY_PEM).unwrap();
+        let private_key = PrivateKey::from_pkcs8_pem(TEST_PRIVATE_KEY_PEM).unwrap();
         let public_key = private_key.to_public_key();
         let public_pem =
             rsa::pkcs8::EncodePublicKey::to_public_key_pem(&public_key, rsa::pkcs8::LineEnding::LF)

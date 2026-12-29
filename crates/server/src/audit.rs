@@ -105,26 +105,14 @@ pub async fn query_logs(
     limit: i64,
     offset: i64,
 ) -> anyhow::Result<(Vec<serde_json::Value>, i64)> {
-    let mut query = "SELECT log_id, user_id, action, resource_type, resource_id, result, error_message, timestamp, ip_address, user_agent, details FROM audit_logs WHERE 1=1".to_string();
-    let mut count_query = "SELECT COUNT(*) as total FROM audit_logs WHERE 1=1".to_string();
-
-    if let Some(uid) = user_id {
-        query.push_str(&format!(" AND user_id = '{}'", uid));
-        count_query.push_str(&format!(" AND user_id = '{}'", uid));
-    }
-    if let Some(act) = action {
-        query.push_str(&format!(" AND action = '{}'", act));
-        count_query.push_str(&format!(" AND action = '{}'", act));
-    }
-    if let Some(rt) = resource_type {
-        query.push_str(&format!(" AND resource_type = '{}'", rt));
-        count_query.push_str(&format!(" AND resource_type = '{}'", rt));
-    }
-
-    query.push_str(&format!(
-        " ORDER BY timestamp DESC LIMIT {} OFFSET {}",
-        limit, offset
-    ));
+    const FILTER: &str = "FROM audit_logs WHERE (?1 IS NULL OR user_id = ?1)
+        AND (?2 IS NULL OR action = ?2) AND (?3 IS NULL OR resource_type = ?3)";
+    let query = format!(
+        "SELECT log_id, user_id, action, resource_type, resource_id, result, error_message,
+         timestamp, ip_address, user_agent, details {FILTER}
+         ORDER BY timestamp DESC LIMIT ?4 OFFSET ?5"
+    );
+    let count_query = format!("SELECT COUNT(*) {FILTER}");
 
     // Fetch logs
     let rows = sqlx::query_as::<
@@ -142,7 +130,12 @@ pub async fn query_logs(
             Option<String>,
             Option<String>,
         ),
-    >(&query)
+    >(sqlx::AssertSqlSafe(query)) // fixed text; values are bound below
+    .bind(user_id)
+    .bind(action)
+    .bind(resource_type)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(pool)
     .await?;
 
@@ -165,7 +158,10 @@ pub async fn query_logs(
         .collect();
 
     // Fetch total count
-    let count_row = sqlx::query_as::<_, (i64,)>(&count_query)
+    let count_row = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(count_query))
+        .bind(user_id)
+        .bind(action)
+        .bind(resource_type)
         .fetch_one(pool)
         .await?;
 
@@ -174,10 +170,11 @@ pub async fn query_logs(
 
 /// Cleanup old audit logs (default: 90 days)
 pub async fn cleanup_old_logs(pool: &SqlitePool, days: i64) -> anyhow::Result<u64> {
-    let cutoff = format!("datetime('now', '-{} days')", days);
-    let query = format!("DELETE FROM audit_logs WHERE timestamp < {}", cutoff);
-
-    let result = sqlx::query(&query).execute(pool).await?;
+    let result =
+        sqlx::query("DELETE FROM audit_logs WHERE julianday(timestamp) < julianday('now', ?)")
+            .bind(format!("-{} days", days.max(0)))
+            .execute(pool)
+            .await?;
 
     tracing::info!("Cleaned up {} old audit logs", result.rows_affected());
     Ok(result.rows_affected())
@@ -200,6 +197,32 @@ pub const ACTION_REMOVE_GROUP_MEMBER: &str = "REMOVE_GROUP_MEMBER";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn filters_are_values_not_sql() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let pool = crate::db::init::initialize_database(path.to_str().unwrap())
+            .await
+            .unwrap();
+        for action in ["LOGIN", "O'Brien"] {
+            let event = AuditEvent::new("local".to_string(), action.to_string());
+            log_event(&pool, event).await.unwrap();
+        }
+        let count = |action: Option<&'static str>| {
+            let pool = pool.clone();
+            async move {
+                query_logs(&pool, None, action, None, 10, 0)
+                    .await
+                    .unwrap()
+                    .1
+            }
+        };
+        assert_eq!(count(None).await, 2);
+        assert_eq!(count(Some("O'Brien")).await, 1);
+        assert_eq!(count(Some("x' OR '1'='1")).await, 0);
+        assert_eq!(cleanup_old_logs(&pool, 1).await.unwrap(), 0);
+    }
 
     #[test]
     fn test_audit_event_builder() {

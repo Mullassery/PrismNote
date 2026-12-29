@@ -30,18 +30,57 @@ pub struct CompletionSuggestion {
     pub sort_text: Option<String>,
 }
 
-/// Get database schema from DuckDB
-pub async fn get_database_schema() -> anyhow::Result<SchemaInfo> {
-    // DuckDB query to get schema information
-    let query = "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'";
+/// The query that lists a database's columns as rows of table, column, type.
+pub fn columns_query(db_type: &str) -> Option<&'static str> {
+    match db_type {
+        "sqlite" => Some(
+            "SELECT m.name, p.name, p.type FROM sqlite_master m, pragma_table_info(m.name) p
+             WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%' ORDER BY m.name, p.cid",
+        ),
+        "duckdb" | "postgresql" => Some(
+            "SELECT table_name, column_name, data_type FROM information_schema.columns
+             WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
+             ORDER BY table_name, ordinal_position",
+        ),
+        "mysql" => Some(
+            "SELECT table_name, column_name, data_type FROM information_schema.columns
+             WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position",
+        ),
+        _ => None,
+    }
+}
 
-    // For now, return an empty schema that can be populated by real DuckDB queries
-    // This will be integrated with actual DuckDB connection later
-    Ok(SchemaInfo { tables: vec![] })
+/// Group rows of table, column, type by table.
+pub fn schema_from_rows(rows: &[serde_json::Value]) -> SchemaInfo {
+    let mut tables: Vec<TableSchema> = vec![];
+    for row in rows {
+        let text = |i: usize| row[i].as_str().unwrap_or_default().to_string();
+        if tables.last().is_none_or(|t| t.name != text(0)) {
+            tables.push(TableSchema {
+                name: text(0),
+                columns: vec![],
+                row_count: None,
+            });
+        }
+        if let Some(table) = tables.last_mut() {
+            table.columns.push(ColumnSchema {
+                name: text(1),
+                data_type: text(2),
+                nullable: true,
+            });
+        }
+    }
+    SchemaInfo { tables }
 }
 
 /// Generate autocomplete suggestions from schema
-pub fn generate_suggestions(schema: &SchemaInfo, prefix: &str) -> Vec<CompletionSuggestion> {
+///
+/// `text` is what is written before the cursor; only its last word counts,
+/// with the table in front of it if there is one (`orders.am`).
+pub fn generate_suggestions(schema: &SchemaInfo, text: &str) -> Vec<CompletionSuggestion> {
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let start = text.trim_end_matches(part).len();
+    let prefix = &text[start..];
     let mut suggestions = Vec::new();
 
     // Add SQL keywords
@@ -150,36 +189,39 @@ pub fn generate_suggestions(schema: &SchemaInfo, prefix: &str) -> Vec<Completion
             suggestions.push(CompletionSuggestion {
                 label: table.name.clone(),
                 kind: "table".to_string(),
-                detail: Some(format!("{} rows", table.row_count.unwrap_or(0))),
+                detail: Some(format!("{} columns", table.columns.len())),
                 documentation: None,
                 sort_text: Some(format!("2_{}", table.name)), // Sort tables third
             });
         }
     }
 
-    // Add columns (when prefix includes a table)
-    if prefix.contains('.') {
-        let parts: Vec<&str> = prefix.split('.').collect();
-        if parts.len() == 2 {
-            let table_name = parts[0];
-            let col_prefix = parts[1].to_lowercase();
-
-            if let Some(table) = schema
-                .tables
+    // Add columns: of the table named before the dot, or of any table.
+    let (table_name, column) = match prefix.rsplit_once('.') {
+        Some((table, column)) => (Some(table), column),
+        None => (None, prefix),
+    };
+    let column = column.to_lowercase();
+    for table in &schema.tables {
+        let wanted = match table_name {
+            Some(name) => table.name.eq_ignore_ascii_case(name),
+            None => !column.is_empty(),
+        };
+        if !wanted {
+            continue;
+        }
+        for col in &table.columns {
+            let known = suggestions
                 .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(table_name))
-            {
-                for col in &table.columns {
-                    if col.name.to_lowercase().starts_with(&col_prefix) {
-                        suggestions.push(CompletionSuggestion {
-                            label: col.name.clone(),
-                            kind: "column".to_string(),
-                            detail: Some(col.data_type.clone()),
-                            documentation: None,
-                            sort_text: Some(format!("3_{}", col.name)), // Sort columns last
-                        });
-                    }
-                }
+                .any(|s| s.kind == "column" && s.label == col.name);
+            if !known && col.name.to_lowercase().starts_with(&column) {
+                suggestions.push(CompletionSuggestion {
+                    label: col.name.clone(),
+                    kind: "column".to_string(),
+                    detail: Some(format!("{} ({})", col.data_type, table.name)),
+                    documentation: None,
+                    sort_text: Some(format!("3_{}", col.name)), // Sort columns last
+                });
             }
         }
     }
@@ -197,6 +239,24 @@ pub fn generate_suggestions(schema: &SchemaInfo, prefix: &str) -> Vec<Completion
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_are_grouped_and_suggested() {
+        let rows = [
+            serde_json::json!(["orders", "id", "INTEGER"]),
+            serde_json::json!(["orders", "amount", "REAL"]),
+            serde_json::json!(["people", "id", "INTEGER"]),
+        ];
+        let schema = schema_from_rows(&rows);
+        assert_eq!(schema.tables.len(), 2);
+        let found = generate_suggestions(&schema, "am");
+        assert!(found.iter().any(|s| s.label == "amount"));
+        let found = generate_suggestions(&schema, "SELECT people.");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "id");
+        let found = generate_suggestions(&schema, "ord");
+        assert!(found.iter().any(|s| s.kind == "table"));
+    }
 
     #[test]
     fn test_keyword_suggestions() {

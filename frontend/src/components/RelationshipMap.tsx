@@ -12,13 +12,17 @@ import coseLayout from 'cytoscape-cose-bilkent'
 import dagreLayout from 'cytoscape-dagre'
 import { useSchemaCache } from '../hooks/useSchemaCache'
 import { buildRelationshipGraph, type CytoscapeEdge, type GraphTableDetail } from '../lib/graphBuilder'
-import type { InferredRelationship } from '../lib/relationshipInference'
+import { inferRelationships } from '../lib/relationshipInference'
+import { toDbType } from '../lib/schemaParser'
 import LayoutControls, { type LayoutMode } from './LayoutControls'
 import LegendPanel from './LegendPanel'
 
 // Register layout algorithms
 cytoscape.use(coseLayout)
 cytoscape.use(dagreLayout)
+
+/** Each table takes two queries. */
+const MAX_TABLES = 100
 
 interface RelationshipMapProps {
   connId: string
@@ -40,14 +44,10 @@ interface EdgeDetail {
 export default function RelationshipMap({
   connId,
   schemaName,
-  dbType: _dbType,
+  dbType,
   onTableClick,
   onClose,
 }: RelationshipMapProps) {
-  // dbType isn't needed here — schemaCache resolves per-connection details
-  // by connId — but is kept in the props contract for parity with sibling
-  // panels that do need it (e.g. SchemaExplorer, TableMetadataPanel).
-  void _dbType
   const schemaCache = useSchemaCache()
   const containerRef = useRef<HTMLDivElement>(null)
   const cyRef = useRef<Core | null>(null)
@@ -55,12 +55,35 @@ export default function RelationshipMap({
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('force-directed')
   const [selectedEdge, setSelectedEdge] = useState<EdgeDetail | null>(null)
   const [loading, setLoading] = useState(false)
+  const [fetching, setFetching] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [showLegend, setShowLegend] = useState(false)
 
+  // The edges come from every table's columns and keys, so load them all.
+  const { fetchSchema, fetchTableDetail } = schemaCache
+  useEffect(() => {
+    let current = true
+    const load = async () => {
+      setFetching(true)
+      const type = toDbType(dbType ?? '')
+      await fetchSchema(connId, type)
+      const tables = useSchemaCache.getState().schemas[connId]?.tables ?? []
+      for (const t of tables.filter((t) => !schemaName || t.schema === schemaName).slice(0, MAX_TABLES)) {
+        if (!current) return
+        await fetchTableDetail(connId, type, t.name, t.schema)
+      }
+      if (current) setFetching(false)
+    }
+    void load()
+    return () => {
+      current = false
+    }
+  }, [connId, schemaName, dbType, fetchSchema, fetchTableDetail])
+
   // Build graph from schema data
   const graph = useMemo(() => {
-    if (!schemaCache.schemas[connId]) return null
+    // Drawn once, when everything is there.
+    if (fetching || !schemaCache.schemas[connId]) return null
 
     const schema = schemaCache.schemas[connId]
     if (schema.status !== 'ready') return null
@@ -74,15 +97,14 @@ export default function RelationshipMap({
       tableDetails[key] = schemaCache.tableDetails[key]
     }
 
-    // Collect inferred FKs (from first table's details)
-    const inferredFks: InferredRelationship[] = []
-    for (const table of tables) {
-      const key = `${connId}.${table.schema || 'main'}.${table.name}`
-      const detail = tableDetails[key]
-      if (detail?.inferredFks) {
-        inferredFks.push(...detail.inferredFks)
-      }
-    }
+    // A name like `customer_id` is only a link if there is a table it names, so
+    // this needs all tables together.
+    const of = (t: (typeof tables)[number]) => tableDetails[`${connId}.${t.schema || 'main'}.${t.name}`]
+    const inferredFks = inferRelationships(
+      tables,
+      new Map(tables.map((t) => [t.name, of(t)?.columns ?? []])),
+      new Map(tables.map((t) => [t.name, of(t)?.constraints ?? []]))
+    )
 
     try {
       return buildRelationshipGraph({
@@ -95,7 +117,7 @@ export default function RelationshipMap({
       console.error('Failed to build graph:', err)
       return null
     }
-  }, [schemaCache, connId, schemaName])
+  }, [schemaCache, connId, schemaName, fetching])
 
   // Initialize cytoscape instance
   useEffect(() => {
@@ -241,8 +263,8 @@ export default function RelationshipMap({
         </div>
         <div className="flex-1 flex items-center justify-center">
           <div className="text-center pn-muted">
-            <AlertCircle size={32} className="mx-auto mb-2" />
-            <p className="text-sm">No database connection</p>
+            <Loader2 size={24} className="mx-auto mb-2 animate-spin" />
+            <p className="text-sm">Loading tables…</p>
           </div>
         </div>
       </div>
@@ -276,7 +298,7 @@ export default function RelationshipMap({
 
       {/* Canvas */}
       <div className="flex-1 flex flex-col overflow-hidden relative">
-        {loading && (
+        {(loading || fetching) && (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/50">
             <div className="flex flex-col items-center gap-2">
               <Loader2 size={24} className="animate-spin text-white" />
@@ -285,11 +307,11 @@ export default function RelationshipMap({
           </div>
         )}
 
-        {error && (
+        {(error || schemaCache.schemas[connId].error) && (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-red-900/50">
             <div className="text-center text-white">
               <AlertCircle size={32} className="mx-auto mb-2" />
-              <p className="text-sm">{error}</p>
+              <p className="text-sm">{error || schemaCache.schemas[connId].error}</p>
             </div>
           </div>
         )}
@@ -456,6 +478,8 @@ function getCytoscapeStyle(): StylesheetJson {
 /**
  * Apply layout algorithm
  */
+// Not animated: closing the map, or new data, would cut the animation short,
+// which cytoscape does not survive.
 function applyLayout(cy: Core, mode: LayoutMode): void {
   // Cytoscape's core `cose` and the `dagre` extension accept different
   // option shapes. `dagre` is not declared in cytoscape's bundled types, so
@@ -466,8 +490,7 @@ function applyLayout(cy: Core, mode: LayoutMode): void {
       avoidOverlap: true,
       nodeRepulsion: 4000,
       idealEdgeLength: 80,
-      animate: true,
-      animationDuration: 500,
+      animate: false,
       randomize: false,
     },
     hierarchical: {
@@ -475,20 +498,17 @@ function applyLayout(cy: Core, mode: LayoutMode): void {
       rankDir: 'TB',
       align: 'DL',
       spacingFactor: 1.5,
-      animate: true,
-      animationDuration: 500,
+      animate: false,
     } as unknown as LayoutOptions,
     circular: {
       name: 'circle',
       avoidOverlap: true,
-      animate: true,
-      animationDuration: 500,
+      animate: false,
     },
     grid: {
       name: 'grid',
       avoidOverlap: true,
-      animate: true,
-      animationDuration: 500,
+      animate: false,
     },
   }
 

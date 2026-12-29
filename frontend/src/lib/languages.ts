@@ -31,12 +31,11 @@ export interface LanguageConfig {
   ext: string
   monacoMode: string
   category: 'scripting' | 'compiled' | 'data' | 'gpu' | 'markup' | 'other'
+  /** Programs that can run it, of which one must be installed */
   runtimes: string[]
   features: {
     syntax_highlighting: boolean
     execution: boolean
-    visualization: boolean
-    interop: string[] // Can interop with these languages
   }
   description?: string
 }
@@ -47,15 +46,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.py',
     monacoMode: 'python',
     category: 'scripting',
-    runtimes: ['CPython 3.8+', 'PyPy', 'Conda'],
+    runtimes: [],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: true,
-      // Reciprocal of cpp/rust/cuda's declared interop with python below —
-      // interop is a mutual relationship (e.g. C++ interops with Python via
-      // pybind11, so Python interops with C++ too).
-      interop: ['sql', 'javascript', 'r', 'julia', 'cpp', 'rust', 'cuda'],
     },
     description: 'General-purpose scripting language. Best for data science and ML.',
   },
@@ -65,14 +59,12 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.sql',
     monacoMode: 'sql',
     category: 'data',
-    runtimes: ['PostgreSQL', 'MySQL', 'BigQuery', 'Snowflake', 'Redshift', 'DuckDB', 'SQLite', 'T-SQL', 'Oracle'],
+    runtimes: [],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: true,
-      interop: ['python', 'javascript', 'r'],
     },
-    description: 'Query language for databases. Integrates with 8+ database backends.',
+    description: 'Query a saved database connection.',
   },
 
   cpp: {
@@ -80,12 +72,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.cpp',
     monacoMode: 'cpp',
     category: 'compiled',
-    runtimes: ['g++', 'clang++', 'MSVC'],
+    runtimes: ['c++', 'g++', 'clang++'],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: false,
-      interop: ['python', 'rust', 'cuda'],
     },
     description: 'High-performance compiled language. For algorithms and systems programming.',
   },
@@ -95,12 +85,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.rs',
     monacoMode: 'rust',
     category: 'compiled',
-    runtimes: ['cargo', 'rustc'],
+    runtimes: ['rustc'],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: false,
-      interop: ['cpp', 'python', 'wasm'],
     },
     description: 'Memory-safe compiled language. Ideal for performance-critical code.',
   },
@@ -110,12 +98,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.go',
     monacoMode: 'go',
     category: 'compiled',
-    runtimes: ['go run', 'go build'],
+    runtimes: ['go'],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: false,
-      interop: ['python', 'cpp', 'rust'],
     },
     description: 'Simple compiled language. Great for concurrent systems and microservices.',
   },
@@ -125,12 +111,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.cu',
     monacoMode: 'cpp',
     category: 'gpu',
-    runtimes: ['NVIDIA CUDA Toolkit 11.0+'],
+    runtimes: ['nvcc'],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: true,
-      interop: ['python', 'cpp'],
     },
     description: 'GPU-accelerated C++. For NVIDIA CUDA-enabled GPUs.',
   },
@@ -140,12 +124,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.mojo',
     monacoMode: 'python',
     category: 'scripting',
-    runtimes: ['Mojo (0.1.0+)'],
+    runtimes: ['mojo'],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: true,
-      interop: ['python', 'cuda'],
     },
     description: 'Emerging language combining Python simplicity with systems programming performance.',
   },
@@ -155,12 +137,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.r',
     monacoMode: 'r',
     category: 'scripting',
-    runtimes: ['R 4.0+', 'Microsoft R Open'],
+    runtimes: ['Rscript'],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: true,
-      interop: ['python', 'sql', 'julia'],
     },
     description: 'Statistical computing language. Essential for data analysis and visualization.',
   },
@@ -170,12 +150,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.jl',
     monacoMode: 'julia',
     category: 'scripting',
-    runtimes: ['Julia 1.6+'],
+    runtimes: ['julia'],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: true,
-      interop: ['python', 'r', 'cpp', 'cuda'],
     },
     description: 'High-performance language for numerical computing and data science.',
   },
@@ -185,12 +163,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.scala',
     monacoMode: 'scala',
     category: 'compiled',
-    runtimes: ['Scala 3.0+', 'JVM 11+'],
+    runtimes: ['scala-cli', 'scala'],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: false,
-      interop: ['java', 'python', 'sql'],
     },
     description: 'JVM language combining functional and OOP. Great for big data (Spark).',
   },
@@ -200,12 +176,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.ts',
     monacoMode: 'typescript',
     category: 'scripting',
-    runtimes: ['Node.js 14+', 'ts-node', 'Deno'],
+    runtimes: ['deno', 'bun', 'tsx', 'node'],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: true,
-      interop: ['javascript', 'python', 'wasm'],
     },
     description: 'Typed JavaScript for large-scale applications and web development.',
   },
@@ -215,12 +189,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.zig',
     monacoMode: 'zig',
     category: 'compiled',
-    runtimes: ['zig 0.11+'],
+    runtimes: ['zig'],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: false,
-      interop: ['cpp', 'c', 'rust', 'wasm'],
     },
     description: 'Modern systems language with improved memory safety and error handling.',
   },
@@ -230,12 +202,10 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     ext: '.js',
     monacoMode: 'javascript',
     category: 'scripting',
-    runtimes: ['Node.js 14+', 'Browser', 'Deno'],
+    runtimes: ['node', 'deno', 'bun'],
     features: {
       syntax_highlighting: true,
       execution: true,
-      visualization: true,
-      interop: ['typescript', 'python', 'wasm'],
     },
     description: 'Language for web and server-side scripting.',
   },
@@ -249,8 +219,6 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     features: {
       syntax_highlighting: true,
       execution: false,
-      visualization: true,
-      interop: [],
     },
     description: 'Lightweight markup for documentation and notes.',
   },
@@ -264,8 +232,6 @@ export const LANGUAGES: Record<CellLanguage, LanguageConfig> = {
     features: {
       syntax_highlighting: false,
       execution: false,
-      visualization: false,
-      interop: [],
     },
     description: 'Plain text without syntax highlighting.',
   },
@@ -300,21 +266,6 @@ export function supportsExecution(language: CellLanguage): boolean {
 }
 
 /**
- * Check if language supports visualization
- */
-export function supportsVisualization(language: CellLanguage): boolean {
-  return LANGUAGES[language]?.features.visualization || false
-}
-
-/**
- * Get languages that can interop with this language
- */
-export function getInteropLanguages(language: CellLanguage): CellLanguage[] {
-  const interop = LANGUAGES[language]?.features.interop || []
-  return interop.filter(isValidLanguage)
-}
-
-/**
  * Get all languages by category
  */
 export function getLanguagesByCategory(category: LanguageConfig['category']): CellLanguage[] {
@@ -329,15 +280,6 @@ export function getLanguagesByCategory(category: LanguageConfig['category']): Ce
 export function getExecutableLanguages(): CellLanguage[] {
   return Object.entries(LANGUAGES)
     .filter(([, config]) => config.features.execution)
-    .map(([key]) => key as CellLanguage)
-}
-
-/**
- * Get all visualizable languages
- */
-export function getVisualizableLanguages(): CellLanguage[] {
-  return Object.entries(LANGUAGES)
-    .filter(([, config]) => config.features.visualization)
     .map(([key]) => key as CellLanguage)
 }
 

@@ -4,13 +4,10 @@ import {
   Folder, FileCode, FileText, ChevronUp, RefreshCw, Loader2,
   FilePlus, FolderPlus, Upload, Eye, EyeOff, Pencil, Trash2, Scissors, Copy, ClipboardPaste,
 } from 'lucide-react'
-import { getReduxDispatch } from '../hooks/useNotebookRedux'
-import { openNotebook } from '../store/notebookSlice'
-import { fromIpynb } from '../lib/ipynb'
+import { openServerNotebook } from '../hooks/useWorkspace'
 import { useExplorerRequest, isDataFile } from '../hooks/useExplorerRequest'
 import { useAIContext } from '../hooks/useAIContext'
 import { apiErrorMessage } from '../lib/errors'
-import { isIpynbRaw } from '../types/notebook'
 
 interface Entry { name: string; path: string; is_dir: boolean }
 interface Listing { path: string; parent: string | null; entries: Entry[] }
@@ -42,6 +39,7 @@ export default function ServerExplorer({ initialPath }: { initialPath?: string }
       useAIContext.getState().setWorkspace(
         res.data.path.split('/').filter(Boolean).pop() || res.data.path,
         (res.data.entries ?? []).map((e) => (e.is_dir ? e.name + '/' : e.name)),
+        res.data.path,
       )
       // git status decorations (best-effort)
       try {
@@ -75,10 +73,7 @@ export default function ServerExplorer({ initialPath }: { initialPath?: string }
 
   const openEntry = async (entry: Entry) => {
     try {
-      const res = await axios.get<{ content: string }>('/api/fs/read', { params: { path: entry.path } })
-      const data: unknown = JSON.parse(res.data.content)
-      if (!isIpynbRaw(data)) throw new Error('Not a valid notebook')
-      getReduxDispatch()(openNotebook(fromIpynb(data, `local-${entry.path}`, entry.name)))
+      await openServerNotebook(entry.path, entry.name)
     } catch (e: unknown) { setError(apiErrorMessage(e, 'Could not open notebook')) }
   }
 

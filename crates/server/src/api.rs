@@ -38,15 +38,41 @@ fn write_notebook(path: &std::path::Path, notebook: &Notebook) -> std::io::Resul
     )
 }
 
-pub async fn list_notebooks(State(state): State<Arc<AppState>>) -> Json<NotebookList> {
-    let notebooks = crate::files::list_notebooks(&state.notebooks_dir)
+pub fn notebook_exists(state: &AppState, id: &str) -> bool {
+    notebook_file(state, id).is_file()
+}
+
+/// The notebooks `user` can open: for an administrator, all of them.
+pub async fn visible_notebooks(state: &AppState, user: &CurrentUser) -> Vec<Notebook> {
+    let all = crate::files::list_notebooks(&state.notebooks_dir)
         .into_iter()
-        .map(|(_, notebook)| notebook)
-        .collect();
+        .map(|(_, notebook)| notebook);
+    if user.is_admin() {
+        return all.collect();
+    }
+    let allowed: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT notebook_id FROM notebooks WHERE owner_id = ?1
+         UNION SELECT notebook_id FROM notebook_access WHERE user_id = ?1",
+    )
+    .bind(&user.user_id)
+    .fetch_all(&state.db_pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+    all.filter(|n| allowed.contains(&n.id)).collect()
+}
+
+pub async fn list_notebooks(
+    user: CurrentUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<NotebookList> {
+    let notebooks = visible_notebooks(&state, &user).await;
     Json(NotebookList { notebooks })
 }
 
 pub async fn create_notebook(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateNotebookRequest>,
 ) -> Result<(StatusCode, Json<Notebook>), (StatusCode, Json<serde_json::Value>)> {
@@ -63,6 +89,7 @@ pub async fn create_notebook(
     };
 
     write_notebook(&notebook_file(&state, &id), &notebook).map_err(save_failed)?;
+    let _ = check_notebook_owner(&state.db_pool, &user.user_id, &id).await; // records the owner
     Ok((StatusCode::CREATED, Json(notebook)))
 }
 
@@ -92,7 +119,15 @@ pub async fn delete_notebook(
     Path(id): Path<String>,
 ) -> StatusCode {
     match std::fs::remove_file(notebook_file(&state, &id)) {
-        Ok(_) => StatusCode::NO_CONTENT,
+        Ok(_) => {
+            // Its shares and history go with it.
+            let _ = crate::records::remove_scope(&state.db_pool, &id).await;
+            let _ = sqlx::query("DELETE FROM notebooks WHERE notebook_id = ?")
+                .bind(&id)
+                .execute(&state.db_pool)
+                .await;
+            StatusCode::NO_CONTENT
+        }
         Err(_) => StatusCode::NOT_FOUND,
     }
 }
@@ -122,23 +157,33 @@ pub async fn kernel_interrupt(
     let Some(handle) = state.kernels.get(&notebook_id).await else {
         return StatusCode::SERVICE_UNAVAILABLE;
     };
+    // Windows has no SIGINT for a single process, so there stopping a cell
+    // means ending the kernel; it restarts by itself with the next cell.
+    if signal_kernel(&handle, cfg!(windows)).await {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+/// Interrupt the interpreter, or end it. Does not take the kernel lock, which
+/// a running cell holds.
+async fn signal_kernel(handle: &crate::kernel::KernelHandle, end: bool) -> bool {
     let pid = handle.pid.load(std::sync::atomic::Ordering::SeqCst);
     if pid <= 0 {
-        return StatusCode::SERVICE_UNAVAILABLE;
+        return false;
     }
-    #[cfg(unix)]
-    {
-        let _ = tokio::process::Command::new("kill")
-            .arg("-INT")
-            .arg(pid.to_string())
-            .status()
-            .await;
-        StatusCode::OK
-    }
-    #[cfg(not(unix))]
-    {
-        StatusCode::NOT_IMPLEMENTED
-    }
+    let mut command = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("taskkill");
+        c.args(["/F", "/T", "/PID"]);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("kill");
+        c.arg(if end { "-KILL" } else { "-INT" });
+        c
+    };
+    let status = command.arg(pid.to_string()).status().await;
+    status.is_ok_and(|s| s.success())
 }
 
 /// Restart this notebook's kernel, clearing all its variables/imports.
@@ -146,9 +191,14 @@ pub async fn kernel_restart(
     State(state): State<Arc<AppState>>,
     Path(notebook_id): Path<String>,
 ) -> StatusCode {
+    // Nothing has run yet, so there is nothing to clear.
     let Some(handle) = state.kernels.get(&notebook_id).await else {
-        return StatusCode::SERVICE_UNAVAILABLE;
+        return StatusCode::OK;
     };
+    // A running cell holds the lock for as long as it runs: end it first.
+    if handle.manager.try_lock().is_err() {
+        signal_kernel(&handle, true).await;
+    }
     let mut kernel = handle.manager.lock().await;
     match kernel.restart() {
         Ok(()) => StatusCode::OK,
@@ -156,65 +206,92 @@ pub async fn kernel_restart(
     }
 }
 
-/// Per-cell interpreter selected by a leading magic line.
-enum Magic {
-    Python,
-    Sql,
-    Shell,
-    Markdown,
-}
+/// The Python that runs a cell in the kernel. `language` is the one picked for
+/// the cell; a magic on the first line (`%sql`, `%%sh`, `%md`, ...) overrides
+/// it. A SQL cell queries `connection`, the id of a saved database, or else the
+/// notebook's DataFrames. Fails with the message to show if a query is refused.
+fn cell_program(
+    code: &str,
+    language: Option<&str>,
+    connection: Option<&str>,
+) -> Result<String, String> {
+    // JSON string syntax is also valid Python string syntax.
+    let quoted = |text: &str| json!(text).to_string();
+    let source = code.trim_start();
+    let (first, rest) = source.split_once('\n').unwrap_or((source, ""));
+    let (magic, argument) = first
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((first.trim(), ""));
+    // `%sql SELECT 1` puts the body on the magic line itself.
+    let body = format!("{}\n{rest}", argument.trim());
+    let body = body.trim();
 
-/// Inspect the first line for a `%magic` (or `--sql` / `!`) and return the
-/// interpreter plus the body to run (with the magic line stripped).
-fn parse_magic(code: &str) -> (Magic, String) {
-    let trimmed = code.trim_start();
-    let first_line = trimmed.lines().next().unwrap_or("").trim();
-    let rest = || trimmed.splitn(2, '\n').nth(1).unwrap_or("").to_string();
-
-    if first_line.eq_ignore_ascii_case("%sql") {
-        (Magic::Sql, rest())
-    } else if trimmed.starts_with("--sql") {
-        (Magic::Sql, trimmed.to_string()) // --sql is a valid SQL comment; keep it
-    } else if first_line.eq_ignore_ascii_case("%sh") || first_line.eq_ignore_ascii_case("%bash") {
-        (Magic::Shell, rest())
-    } else if let Some(cmd) = first_line.strip_prefix('!') {
-        // `!cmd` shell escape (single line)
-        (Magic::Shell, cmd.to_string())
-    } else if first_line.eq_ignore_ascii_case("%md") || first_line.eq_ignore_ascii_case("%markdown")
-    {
-        (Magic::Markdown, rest())
-    } else if first_line.eq_ignore_ascii_case("%python") || first_line.eq_ignore_ascii_case("%py") {
-        (Magic::Python, rest())
-    } else {
-        (Magic::Python, code.to_string())
-    }
-}
-
-/// Run a shell command and return its combined output as a stream object.
-async fn run_shell_cell(cmd: &str) -> anyhow::Result<Vec<serde_json::Value>> {
-    let out = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .output()
-        .await?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&err);
-    }
-    let name = if out.status.success() {
-        "stdout"
-    } else {
-        "stderr"
+    let magic = magic
+        .strip_prefix("%%")
+        .or_else(|| magic.strip_prefix('%'))
+        .map(str::to_lowercase);
+    let (language, body) = match magic.as_deref() {
+        Some("sql") => ("sql", body),
+        Some("sh" | "bash" | "shell") => ("sh", body),
+        Some("md" | "markdown") => ("markdown", body),
+        Some("py" | "python") => ("python", body),
+        Some("js") => ("javascript", body),
+        Some(
+            name @ ("javascript" | "typescript" | "ruby" | "r" | "julia" | "scala" | "go" | "zig"
+            | "mojo" | "rust" | "cpp" | "cuda"),
+        ) => (name, body),
+        _ if source.starts_with("--sql") => ("sql", source),
+        _ => (language.unwrap_or("python"), code),
     };
-    Ok(vec![serde_json::json!({
-        "output_type": "stream",
-        "name": name,
-        "text": [text],
-    })])
+    Ok(match language {
+        "python" => body.to_string(),
+        "sql" => {
+            if let Some(id) = connection.filter(|id| !id.is_empty()) {
+                let saved = load_databases().into_iter().find(|d| d.id == id);
+                let connection = saved.ok_or("its database connection no longer exists")?;
+                return db_query_py(&connection, body);
+            }
+            crate::query_validator::QueryValidator::validate(body).map_err(|e| e.to_string())?;
+            // DuckDB runs inside the kernel, so a query can name DataFrames
+            // from other cells. Statements without a result return None.
+            format!(
+                "try:\n    import duckdb as __prism_ddb__\nexcept ImportError:\n    raise ImportError('SQL on DataFrames needs DuckDB: pip install duckdb') from None\n__prism_result__ = __prism_ddb__.sql({})\n__prism_result__.df() if __prism_result__ is not None else None",
+                quoted(body)
+            )
+        }
+        "sh" => format!("__prism_shell__({}, check=True)", quoted(body)),
+        "markdown" => format!("__prism_markdown__({})", quoted(body)),
+        "raw" => String::new(),
+        other => format!("__prism_language__({}, {})", quoted(other), quoted(body)),
+    })
+}
+
+/// Run one cell, whatever its language, and return its Jupyter-style outputs.
+/// Failures of the cell itself are among the outputs.
+async fn run_cell(
+    kernel: &mut crate::kernel::KernelManager,
+    cell: &crate::jobs::JobCell,
+    stream: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Vec<serde_json::Value> {
+    let error = |name: &str, message: String| {
+        vec![json!({
+            "output_type": "error", "ename": name, "evalue": message,
+            "traceback": [message], "text": [message],
+        })]
+    };
+    let program = match cell_program(
+        &cell.source,
+        cell.language.as_deref(),
+        cell.sql_connection.as_deref(),
+    ) {
+        Ok(program) => program,
+        Err(e) => return error("QueryRefused", format!("This query was not run: {e}")),
+    };
+    match kernel.execute_streaming(&program, stream).await {
+        Ok((_, outputs)) => outputs,
+        Err(e) => error("KernelError", e.to_string()),
+    }
 }
 
 /// Convert a kernel JSON output object (Jupyter-style) into our `Output` model,
@@ -251,7 +328,35 @@ fn value_to_output(out: serde_json::Value) -> Output {
     }
 }
 
+/// Add a run to the notebook's history. A failure to do so is only logged: the
+/// cell did run.
+async fn remember_run(
+    pool: &sqlx::SqlitePool,
+    mut record: crate::execution::ExecutionRecord,
+    took: std::time::Duration,
+    outputs: &[serde_json::Value],
+) {
+    record = record.with_duration(took.as_millis() as i64);
+    if let Some(e) = outputs.iter().find(|o| o["output_type"] == "error") {
+        let part = |key: &str| e[key].as_str().unwrap_or_default().to_string();
+        let message: String = format!("{}: {}", part("ename"), part("evalue"))
+            .chars()
+            .take(1000)
+            .collect();
+        record = record.with_error(&message);
+    }
+    let saved = async {
+        // The history refers to the notebook's row, which a file has none of yet.
+        crate::middleware::ownership::claim_for_local(pool, &record.notebook_id).await?;
+        crate::execution::record_execution(pool, &record).await
+    };
+    if let Err(e) = saved.await {
+        tracing::warn!("Could not add a run to the history: {e}");
+    }
+}
+
 pub async fn execute_cell(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(req): Json<ExecuteCellRequest>,
@@ -356,84 +461,51 @@ pub async fn execute_cell(
             )
         }
     };
-    let mut kernel = handle.manager.lock().await;
-    let k = &mut *kernel;
-    {
-        // Route the cell by its leading magic (Zeppelin-style interpreters).
-        let (magic, body) = parse_magic(&code);
-
-        // Live-output streaming: forward stdout chunks to WS clients tagged
-        // with this cell id. Additive — the response below is authoritative.
-        let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        {
-            let btx = state.stream_tx.clone();
-            let cid = req.cell_id.clone();
-            tokio::spawn(async move {
-                while let Some(chunk) = srx.recv().await {
-                    let _ = btx.send(json!({ "cell_id": cid, "text": chunk }).to_string());
-                }
-            });
+    // Live output goes to WebSocket clients tagged with this cell's id. It is
+    // extra: the response below has everything.
+    let (stream, mut chunks) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (live, cell_id, notebook) = (state.stream_tx.clone(), req.cell_id.clone(), id.clone());
+    tokio::spawn(async move {
+        while let Some(chunk) = chunks.recv().await {
+            let _ = live.send(
+                json!({ "notebook_id": notebook, "cell_id": cell_id, "text": chunk }).to_string(),
+            );
         }
+    });
 
-        let result = match magic {
-            Magic::Sql => {
-                // SECURITY: Validate SQL query before execution to prevent injection
-                if let Err(e) = crate::query_validator::QueryValidator::validate(&body) {
-                    let error_msg = format!("SQL query validation failed: {}", e);
-                    Ok(vec![serde_json::json!({
-                        "output_type": "error",
-                        "ename": "ValidationError",
-                        "evalue": error_msg,
-                        "traceback": []
-                    })])
-                } else {
-                    // Run SQL in-process via DuckDB inside the shared Python kernel.
-                    // DuckDB can query pandas DataFrames defined in other cells by
-                    // name, so `%sql SELECT * FROM my_df` just works. Result is a
-                    // DataFrame -> renders as an HTML table (chartable downstream).
-                    let q = serde_json::to_string(&body).unwrap_or_else(|_| "\"\"".to_string());
-                    let py = format!(
-                            "try:\n    import duckdb as _ddb\nexcept ImportError:\n    raise ImportError('%sql needs DuckDB — install it: pip install duckdb')\n_ddb.sql({}).df()",
-                            q
-                        );
-                    match k.execute(&py).await {
-                        Ok((_s, o)) => Ok(o),
-                        Err(e) => Err(e),
-                    }
-                }
-            }
-            Magic::Shell => run_shell_cell(&body).await,
-            Magic::Markdown => Ok(vec![serde_json::json!({
-                "output_type": "display_data",
-                "data": {"text/markdown": body},
-                "metadata": {},
-            })]),
-            Magic::Python => match k.execute_streaming(&body, Some(stx)).await {
-                Ok((_stdout, outputs)) => Ok(outputs),
-                Err(e) => Err(e),
-            },
+    // In a task of its own, so that a page reload does not abandon the cell
+    // halfway through its exchange with the kernel.
+    let mut record =
+        crate::execution::ExecutionRecord::new(id.clone(), req.cell_id.clone(), user.user_id)
+            .with_code_preview(&code);
+    let pool = state.db_pool.clone();
+    let run = tokio::spawn(async move {
+        let mut kernel = handle.manager.lock().await;
+        let start = std::time::Instant::now();
+        let cell = crate::jobs::JobCell {
+            source: code,
+            language: req.language,
+            sql_connection: req.sql_connection,
         };
-
-        match result {
-            Ok(outputs) => {
-                let response = ExecuteCellResponse {
-                    execution_count: k.execution_count(),
-                    outputs: outputs.into_iter().map(value_to_output).collect(),
-                };
-                (StatusCode::OK, Json(response))
-            }
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                Json(ExecuteCellResponse {
-                    execution_count: 1,
-                    outputs: vec![Output {
-                        output_type: "error".to_string(),
-                        text: Some(vec![e.to_string()]),
-                        ..Default::default()
-                    }],
-                }),
-            ),
+        let outputs = run_cell(&mut kernel, &cell, Some(stream)).await;
+        let execution_count = kernel.execution_count();
+        drop(kernel);
+        record.execution_count = Some(execution_count as i32);
+        remember_run(&pool, record, start.elapsed(), &outputs).await;
+        ExecuteCellResponse {
+            execution_count,
+            outputs: outputs.into_iter().map(value_to_output).collect(),
         }
+    });
+    match run.await {
+        Ok(response) => (StatusCode::OK, Json(response)),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ExecuteCellResponse {
+                execution_count: 0,
+                outputs: vec![],
+            }),
+        ),
     }
 }
 
@@ -447,23 +519,15 @@ pub struct TerminalRequest {
 /// Run a shell command and return combined stdout+stderr. Local dev tool — runs
 /// in the server process's working directory (or `cwd` if provided).
 pub async fn terminal_exec(
-    crate::middleware::auth::CurrentUser { user_id, roles, .. }: crate::middleware::auth::CurrentUser,
+    user: crate::middleware::auth::CurrentUser,
     Json(req): Json<TerminalRequest>,
 ) -> Json<serde_json::Value> {
-    // Restrict terminal exec to authenticated admin users only to prevent
-    // arbitrary command execution by unauthenticated/unauthorized callers.
-    let is_admin = roles.iter().any(|r| r == "Admin" || r == "admin");
-    if !is_admin {
+    if !user.is_admin() {
         return Json(serde_json::json!({
-            "output": "prismnote: permission denied (admin required)",
+            "output": "prismnote: permission denied (administrator required)",
             "exit_code": 126
         }));
     }
-
-    // Avoid invoking a shell with arbitrary user strings where possible.
-    // For safety, we still support shell mode but the endpoint is now
-    // authenticated and admin-gated. Additional validation could be added,
-    // but the critical fix is to require authentication and authorization.
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(&req.command);
     if let Some(dir) = req.cwd.as_ref() {
@@ -488,27 +552,6 @@ pub async fn terminal_exec(
     Json(serde_json::json!({ "output": output.trim_end_matches('\n'), "exit_code": code }))
 }
 
-async fn execute_sql_cell(
-    code: &str,
-    _state: &Arc<AppState>,
-) -> anyhow::Result<Vec<serde_json::Value>> {
-    let sql_code = code
-        .trim()
-        .strip_prefix("--sql")
-        .or_else(|| code.trim().strip_prefix("%sql"))
-        .unwrap_or(code)
-        .trim();
-
-    // Placeholder for SQL execution
-    // Full implementation would parse connection ID and execute via database manager
-
-    Ok(vec![json!({
-        "output_type": "stream",
-        "name": "stdout",
-        "text": format!("SQL Query (v0.2 feature): {}\n\n[Full SQL execution coming in v0.2 - configure database connections]", sql_code)
-    })])
-}
-
 #[derive(Serialize)]
 pub struct AIConfigResponse {
     pub configured: bool,
@@ -527,12 +570,14 @@ pub struct AIConfigDetail {
     pub openai_model: Option<String>,
     pub claude_key_set: bool,
     pub openai_key_set: bool,
+    pub tavily_key_set: bool,
 }
 
 pub async fn get_ai_config(State(state): State<Arc<AppState>>) -> Json<AIConfigDetail> {
     match state.ai_engine.read().await.as_ref() {
         Some(engine) => {
             let c = engine.config();
+            let is_set = |key: &Option<String>| key.as_deref().is_some_and(|k| !k.is_empty());
             Json(AIConfigDetail {
                 configured: true,
                 provider: Some(c.provider.clone()),
@@ -540,16 +585,9 @@ pub async fn get_ai_config(State(state): State<Arc<AppState>>) -> Json<AIConfigD
                 ollama_model: c.ollama_model.clone(),
                 claude_model: c.claude_model.clone(),
                 openai_model: c.openai_model.clone(),
-                claude_key_set: c
-                    .claude_api_key
-                    .as_deref()
-                    .map(|k| !k.is_empty())
-                    .unwrap_or(false),
-                openai_key_set: c
-                    .openai_api_key
-                    .as_deref()
-                    .map(|k| !k.is_empty())
-                    .unwrap_or(false),
+                claude_key_set: is_set(&c.claude_api_key),
+                openai_key_set: is_set(&c.openai_api_key),
+                tavily_key_set: is_set(&c.tavily_api_key),
             })
         }
         None => Json(AIConfigDetail {
@@ -561,6 +599,7 @@ pub async fn get_ai_config(State(state): State<Arc<AppState>>) -> Json<AIConfigD
             openai_model: None,
             claude_key_set: false,
             openai_key_set: false,
+            tavily_key_set: false,
         }),
     }
 }
@@ -574,26 +613,31 @@ pub struct AIConfigRequest {
     pub claude_model: Option<String>,
     pub openai_api_key: Option<String>,
     pub openai_model: Option<String>,
+    pub tavily_api_key: Option<String>,
 }
 
 pub async fn set_ai_config(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<AIConfigRequest>,
 ) -> (StatusCode, Json<AIConfigResponse>) {
+    // The provider and its keys are shared by every account.
+    if !user.is_admin() {
+        let refused = AIConfigResponse {
+            configured: false,
+            provider: None,
+        };
+        return (StatusCode::FORBIDDEN, Json(refused));
+    }
     // Build the engine from the posted config, swap it in at runtime, and persist
     // it so the choice survives restarts. This is what makes the AI settings UI
     // actually take effect (previously it was a no-op).
     // Preserve already-saved API keys when the request omits them (the settings
     // UI only sends a key when the user types a new one), so changing provider or
     // model never silently wipes a stored key.
-    let (prev_claude, prev_openai) = {
-        match state.ai_engine.read().await.as_ref() {
-            Some(e) => (
-                e.config().claude_api_key.clone(),
-                e.config().openai_api_key.clone(),
-            ),
-            None => (None, None),
-        }
+    let previous = match state.ai_engine.read().await.as_ref() {
+        Some(engine) => engine.config().clone(),
+        None => Default::default(),
     };
     let keep = |new: Option<String>, prev: Option<String>| -> Option<String> {
         match new {
@@ -605,14 +649,15 @@ pub async fn set_ai_config(
         provider: req.provider.clone(),
         ollama_url: req.ollama_url.clone(),
         ollama_model: req.ollama_model.clone(),
-        claude_api_key: keep(req.claude_api_key.clone(), prev_claude),
+        claude_api_key: keep(req.claude_api_key.clone(), previous.claude_api_key),
         claude_model: req.claude_model.clone(),
-        openai_api_key: keep(req.openai_api_key.clone(), prev_openai),
+        openai_api_key: keep(req.openai_api_key.clone(), previous.openai_api_key),
         openai_model: req.openai_model.clone(),
+        tavily_api_key: keep(req.tavily_api_key.clone(), previous.tavily_api_key),
     };
 
     if let Ok(json) = serde_json::to_string_pretty(&config) {
-        let _ = std::fs::write(&state.ai_config_path, json);
+        write_private(std::path::Path::new(&state.ai_config_path), &json);
     }
 
     *state.ai_engine.write().await = Some(Arc::new(crate::ai::AIEngine::new(config)));
@@ -631,79 +676,67 @@ pub struct AIResponseData {
     pub suggestion: String,
 }
 
-pub async fn ai_explain(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<AIRequest>,
-) -> (StatusCode, Json<AIResponseData>) {
-    match state.ai_engine.read().await.as_ref() {
-        Some(engine) => match engine.explain(&req.code).await {
-            Ok(suggestion) => (StatusCode::OK, Json(AIResponseData { suggestion })),
-            Err(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(AIResponseData {
-                    suggestion: "Error getting AI response".to_string(),
-                }),
-            ),
-        },
-        None => (
+type AiReply = Result<Json<AIResponseData>, (StatusCode, Json<serde_json::Value>)>;
+
+/// The provider set up under Settings.
+async fn ai_engine(
+    state: &AppState,
+) -> Result<Arc<crate::ai::AIEngine>, (StatusCode, Json<serde_json::Value>)> {
+    // Cloned, so that a long answer does not hold up saving the settings.
+    state.ai_engine.read().await.clone().ok_or_else(|| {
+        (
             StatusCode::BAD_REQUEST,
-            Json(AIResponseData {
-                suggestion: "AI not configured".to_string(),
-            }),
-        ),
-    }
+            Json(json!({ "error": "No AI provider is set up. Choose one in Settings → AI Provider" })),
+        )
+    })
 }
 
-pub async fn ai_fix(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<AIRequest>,
-) -> (StatusCode, Json<AIResponseData>) {
-    match state.ai_engine.read().await.as_ref() {
-        Some(engine) => {
-            let error = req.error.as_deref().unwrap_or("Unknown error");
-            match engine.fix_error(&req.code, error).await {
-                Ok(suggestion) => (StatusCode::OK, Json(AIResponseData { suggestion })),
-                Err(_) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(AIResponseData {
-                        suggestion: "Error getting AI response".to_string(),
-                    }),
-                ),
-            }
-        }
-        None => (
-            StatusCode::BAD_REQUEST,
-            Json(AIResponseData {
-                suggestion: "AI not configured".to_string(),
-            }),
-        ),
-    }
+fn language(given: &Option<String>) -> &str {
+    given.as_deref().unwrap_or("python")
+}
+
+fn ai_failure(e: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({ "error": e.to_string() })),
+    )
+}
+
+fn ai_reply(answer: anyhow::Result<String>) -> AiReply {
+    answer
+        .map(|suggestion| Json(AIResponseData { suggestion }))
+        .map_err(ai_failure)
+}
+
+pub async fn ai_explain(State(state): State<Arc<AppState>>, Json(req): Json<AIRequest>) -> AiReply {
+    ai_reply(
+        ai_engine(&state)
+            .await?
+            .explain(&req.code, language(&req.language))
+            .await,
+    )
+}
+
+pub async fn ai_fix(State(state): State<Arc<AppState>>, Json(req): Json<AIRequest>) -> AiReply {
+    let error = req.error.as_deref().unwrap_or("Unknown error");
+    ai_reply(
+        ai_engine(&state)
+            .await?
+            .fix_error(&req.code, error, language(&req.language))
+            .await,
+    )
 }
 
 pub async fn ai_complete(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AIRequest>,
-) -> (StatusCode, Json<AIResponseData>) {
-    match state.ai_engine.read().await.as_ref() {
-        Some(engine) => match engine
-            .complete_code(&req.code, req.context.as_deref())
-            .await
-        {
-            Ok(suggestion) => (StatusCode::OK, Json(AIResponseData { suggestion })),
-            Err(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(AIResponseData {
-                    suggestion: "Error getting AI response".to_string(),
-                }),
-            ),
-        },
-        None => (
-            StatusCode::BAD_REQUEST,
-            Json(AIResponseData {
-                suggestion: "AI not configured".to_string(),
-            }),
-        ),
-    }
+) -> AiReply {
+    let engine = ai_engine(&state).await?;
+    ai_reply(
+        engine
+            .complete_code(&req.code, req.context.as_deref(), language(&req.language))
+            .await,
+    )
 }
 
 // ── Server-side filesystem browser ──────────────────────────────────────────
@@ -965,6 +998,37 @@ pub async fn fs_copy(Json(req): Json<FsMoveReq>) -> (StatusCode, Json<serde_json
 }
 
 #[cfg(test)]
+mod cell_tests {
+    use super::*;
+
+    #[test]
+    fn magics_and_languages_pick_the_program() {
+        let program = |code, language| cell_program(code, language, None).unwrap();
+        assert_eq!(program("x = 1", None), "x = 1");
+        assert_eq!(program("%python\nx = 1", Some("r")), "x = 1");
+        for sql in ["%sql SELECT 1", "%%sql\nSELECT 1", "%SQL\nSELECT 1"] {
+            assert!(program(sql, None).contains(r#".sql("SELECT 1")"#), "{sql}");
+        }
+        assert!(program("%sh\nls", None).starts_with(r#"__prism_shell__("ls""#));
+        assert!(program("a", Some("go")).starts_with(r#"__prism_language__("go", "a""#));
+        assert!(cell_program("%sql GRANT ALL ON t TO x", None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn failures_are_reported_as_errors() {
+        let mut k = crate::kernel::KernelManager::new().unwrap();
+        for code in ["%sh exit 3", "%sql GRANT ALL ON t TO x", "1/0"] {
+            let outputs = run_cell(&mut k, &code.to_string().into(), None).await;
+            let last = outputs.last().unwrap();
+            assert_eq!(last["output_type"], "error", "{code}");
+            assert_ne!(last["evalue"], "", "{code}");
+        }
+        let outputs = run_cell(&mut k, &"!echo hi".to_string().into(), None).await;
+        assert_eq!(outputs[0]["text"], json!(["hi\n"]));
+    }
+}
+
+#[cfg(test)]
 mod fs_tests {
     use super::*;
     use std::fs::{read_to_string, write};
@@ -1021,32 +1085,76 @@ pub struct AIEditRequest {
     pub code: String,
     pub instruction: String,
     pub context: Option<String>,
+    pub language: Option<String>,
 }
 
 pub async fn ai_edit(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AIEditRequest>,
-) -> (StatusCode, Json<AIResponseData>) {
-    match state.ai_engine.read().await.as_ref() {
-        Some(engine) => match engine
-            .transform(&req.code, &req.instruction, req.context.as_deref())
-            .await
-        {
-            Ok(suggestion) => (StatusCode::OK, Json(AIResponseData { suggestion })),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(AIResponseData {
-                    suggestion: format!("AI error: {}", e),
-                }),
-            ),
-        },
-        None => (
-            StatusCode::BAD_REQUEST,
-            Json(AIResponseData {
-                suggestion: "AI not configured".to_string(),
-            }),
-        ),
-    }
+) -> AiReply {
+    let engine = ai_engine(&state).await?;
+    let context = req.context.as_deref();
+    ai_reply(
+        engine
+            .transform(
+                &req.code,
+                &req.instruction,
+                context,
+                language(&req.language),
+            )
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+pub struct AISqlRequest {
+    pub question: String,
+    #[serde(flatten)]
+    pub source: SchemaSource,
+}
+
+/// Write a SQL query for a question about a database, or a notebook's
+/// DataFrames. Only names and types of columns are sent to the AI provider.
+pub async fn ai_sql(
+    user: CurrentUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AISqlRequest>,
+) -> AiReply {
+    let schema = schema_of(&state, &user, req.source).await?;
+    let tables: Vec<String> = schema
+        .tables
+        .iter()
+        .map(|t| {
+            let columns: Vec<String> = t
+                .columns
+                .iter()
+                .map(|c| format!("{} {}", c.name, c.data_type))
+                .collect();
+            format!("{} ({})", t.name, columns.join(", "))
+        })
+        .collect();
+    let engine = ai_engine(&state).await?;
+    ai_reply(engine.nl_to_sql(&req.question, &tables.join("\n")).await)
+}
+
+#[derive(Deserialize)]
+pub struct WebSearchRequest {
+    pub query: String,
+    pub count: Option<u8>,
+    #[serde(default)]
+    pub thorough: bool,
+}
+
+pub async fn ai_web_search(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WebSearchRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let engine = ai_engine(&state).await?;
+    let results = engine
+        .web_search(&req.query, req.count.unwrap_or(5), req.thorough)
+        .await
+        .map_err(ai_failure)?;
+    Ok(Json(json!({ "results": results })))
 }
 
 // ── Cloud deployment: generate ready-to-use artifacts ────────────────────────
@@ -1239,8 +1347,76 @@ pub async fn git_init(Json(req): Json<GitOpReq>) -> (StatusCode, Json<serde_json
 }
 
 pub async fn git_clone(Json(req): Json<GitCloneReq>) -> (StatusCode, Json<serde_json::Value>) {
-    let (ok, out) = git(None, &["clone", &req.url, &req.dir]).await;
+    if !clone_url_allowed(&req.url) {
+        return git_json(
+            false,
+            "only https://, ssh:// or user@host:path repository URLs can be cloned".to_string(),
+        );
+    }
+    // `--` so a URL or folder starting with `-` is never read as an option
+    // (such as --upload-pack=<command>).
+    let (ok, out) = git(None, &["clone", "--", &req.url, &req.dir]).await;
     git_json(ok, out)
+}
+
+/// A remote repository URL: `https://`, `ssh://`, or scp-like
+/// `user@host:path`. Local paths, `file://`, `ext::` and other transports,
+/// and anything starting with `-`, are refused.
+fn clone_url_allowed(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if url.starts_with('-') || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if lower.starts_with("https://") || lower.starts_with("ssh://") {
+        return true;
+    }
+    // scp-like: user@host:path, with no scheme.
+    match url.split_once(':') {
+        Some((user_host, path)) if !url.contains("://") && !path.is_empty() => {
+            match user_host.split_once('@') {
+                Some((user, host)) => {
+                    !user.is_empty()
+                        && !host.is_empty()
+                        && user_host
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "._-@".contains(c))
+                }
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod clone_url_tests {
+    use super::clone_url_allowed;
+
+    #[test]
+    fn only_remote_repository_urls_can_be_cloned() {
+        for ok in [
+            "https://github.com/o/r.git",
+            "HTTPS://github.com/o/r",
+            "ssh://git@github.com/o/r.git",
+            "git@github.com:o/r.git",
+        ] {
+            assert!(clone_url_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "--upload-pack=touch /tmp/pwned",
+            "-u",
+            "file:///etc",
+            "/home/me/private-repo",
+            "ext::sh -c touch% /tmp/pwned",
+            "http://example.com/r.git",
+            "git://example.com/r.git",
+            "host:path",
+            "a b@host:path",
+            "",
+        ] {
+            assert!(!clone_url_allowed(bad), "{bad}");
+        }
+    }
 }
 
 pub async fn git_commit(Json(req): Json<GitOpReq>) -> (StatusCode, Json<serde_json::Value>) {
@@ -1274,12 +1450,12 @@ pub async fn git_pull(Json(req): Json<GitOpReq>) -> (StatusCode, Json<serde_json
 }
 
 // ── Jobs: run a whole notebook as a unit, optionally on a schedule ───────────
-use crate::jobs::{Job, JobRun, Schedule};
+use crate::jobs::{Job, JobCell, JobRun, Schedule};
 
 #[derive(Deserialize)]
 pub struct CreateJobRequest {
     pub name: String,
-    pub cells: Vec<String>,
+    pub cells: Vec<JobCell>,
     #[serde(default)]
     pub schedule: Option<Schedule>,
 }
@@ -1288,7 +1464,7 @@ pub struct CreateJobRequest {
 /// by job id, isolated from every notebook's kernel and every other job's),
 /// returning a run summary. Each cell that emits an `error` output counts
 /// as failed.
-async fn execute_job_cells(state: &Arc<AppState>, job_id: &str, cells: &[String]) -> JobRun {
+async fn execute_job_cells(state: &Arc<AppState>, job_id: &str, cells: &[JobCell]) -> JobRun {
     let started = chrono::Local::now().to_rfc3339();
     let mut ok = 0usize;
     let mut failed = 0usize;
@@ -1298,27 +1474,24 @@ async fn execute_job_cells(state: &Arc<AppState>, job_id: &str, cells: &[String]
     match state.kernels.get_or_spawn(&kernel_key).await {
         Ok(handle) => {
             let mut k = handle.manager.lock().await;
-            for (i, code) in cells.iter().enumerate() {
-                if code.trim().is_empty() {
+            for (i, cell) in cells.iter().enumerate() {
+                if cell.source.trim().is_empty() {
                     continue;
                 }
-                match k.execute(code).await {
-                    Ok((_s, outputs)) => {
-                        let has_err = outputs.iter().any(|o| {
-                            o.get("output_type").and_then(|v| v.as_str()) == Some("error")
-                        });
-                        if has_err {
-                            failed += 1;
-                            log.push_str(&format!("cell {} ❌ error\n", i + 1));
-                        } else {
-                            ok += 1;
-                            log.push_str(&format!("cell {} ✓\n", i + 1));
-                        }
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        log.push_str(&format!("cell {} ❌ {}\n", i + 1, e));
-                    }
+                let outputs = run_cell(&mut k, cell, None).await;
+                let error = outputs.iter().find(|o| o["output_type"] == "error");
+                if let Some(e) = error {
+                    failed += 1;
+                    let (name, text) = (e["ename"].as_str(), e["evalue"].as_str());
+                    log.push_str(&format!(
+                        "cell {} ❌ {}: {}\n",
+                        i + 1,
+                        name.unwrap_or("error"),
+                        text.unwrap_or_default()
+                    ));
+                } else {
+                    ok += 1;
+                    log.push_str(&format!("cell {} ✓\n", i + 1));
                 }
             }
         }
@@ -1589,6 +1762,14 @@ with DAG(
     )
 }
 
+/// The kernel, unless a cell keeps it busy for more than a moment.
+async fn lock_idle(
+    handle: &crate::kernel::KernelHandle,
+) -> Option<tokio::sync::MutexGuard<'_, crate::kernel::KernelManager>> {
+    let wait = std::time::Duration::from_secs(2);
+    tokio::time::timeout(wait, handle.manager.lock()).await.ok()
+}
+
 // ── Variable explorer ────────────────────────────────────────────────────────
 pub async fn kernel_variables(
     State(state): State<Arc<AppState>>,
@@ -1600,7 +1781,12 @@ pub async fn kernel_variables(
             Json(json!({ "variables": [] })),
         );
     };
-    let mut kernel = handle.manager.lock().await;
+    let Some(mut kernel) = lock_idle(&handle).await else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "The kernel is busy running a cell", "variables": [] })),
+        );
+    };
     match kernel.inspect().await {
         Ok(v) => (StatusCode::OK, Json(json!({ "variables": v }))),
         Err(e) => (
@@ -1615,46 +1801,22 @@ pub async fn kernel_variables(
 // route through the configured backend engine (non-streaming) so the same panel
 // works regardless of provider.
 #[derive(Deserialize)]
-pub struct ChatMessage {
-    pub role: String,
-    pub content: String,
-}
-#[derive(Deserialize)]
 pub struct AIChatRequest {
     pub system: Option<String>,
-    pub messages: Vec<ChatMessage>,
+    pub messages: Vec<crate::ai::Message>,
 }
 
 pub async fn ai_chat(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AIChatRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let engine = match state.ai_engine.read().await.as_ref() {
-        Some(e) => e.clone(),
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "No AI provider configured" })),
-            )
-        }
-    };
-    // Flatten the conversation into a single prompt (call_api is single-shot).
-    let mut prompt = String::new();
-    if let Some(sys) = req.system.as_ref() {
-        prompt.push_str(sys);
-        prompt.push_str("\n\n");
-    }
-    for m in &req.messages {
-        prompt.push_str(&format!("{}: {}\n", m.role.to_uppercase(), m.content));
-    }
-    prompt.push_str("ASSISTANT:");
-    match engine.call_api(&prompt).await {
-        Ok(reply) => (StatusCode::OK, Json(json!({ "reply": reply }))),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        ),
-    }
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let engine = ai_engine(&state).await?;
+    let system = req.system.as_deref().unwrap_or_default();
+    let reply = engine
+        .chat(system, &req.messages)
+        .await
+        .map_err(ai_failure)?;
+    Ok(Json(json!({ "reply": reply })))
 }
 
 // ── Code formatting (pretty-print) ────────────────────────────────────────────
@@ -1681,7 +1843,11 @@ pub async fn format_code(
         ),
         None => (
             StatusCode::OK,
-            Json(json!({ "code": code, "changed": false })),
+            Json(json!({
+                "code": code,
+                "changed": false,
+                "error": "Not formatted. The code may have a syntax error, or no formatter is installed (pip install black).",
+            })),
         ),
     }
 }
@@ -1699,7 +1865,7 @@ async fn run_formatter(code: &str) -> Option<String> {
 
 async fn pipe_python(args: &[&str], code: &str) -> Option<String> {
     use tokio::io::AsyncWriteExt;
-    let mut child = tokio::process::Command::new("python")
+    let mut child = tokio::process::Command::new(crate::kernel::python_binary())
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1739,22 +1905,33 @@ async fn explore_dispatch(
         .as_object_mut()
         .and_then(|map| map.remove("notebook_id"))
         .and_then(|v| v.as_str().map(str::to_string));
-    let Some(notebook_id) = notebook_id else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "missing notebook_id" })),
-        );
+    // A file or a query can be explored without a notebook; a variable cannot.
+    let standalone = matches!(req["source"]["kind"].as_str(), Some("file" | "sql"));
+    let notebook_id = match notebook_id {
+        Some(id) => id,
+        None if standalone => crate::kernel::KernelRegistry::SYSTEM_KEY.to_string(),
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "missing notebook_id" })),
+            )
+        }
     };
     if let Some(map) = req.as_object_mut() {
         map.insert("op".to_string(), json!(op));
     }
-    let Some(handle) = state.kernels.get(&notebook_id).await else {
+    let Ok(handle) = state.kernels.get_or_spawn(&notebook_id).await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "kernel unavailable" })),
+            Json(json!({ "error": "Python was not found on this computer" })),
         );
     };
-    let mut kernel = handle.manager.lock().await;
+    let Some(mut kernel) = lock_idle(&handle).await else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "The kernel is busy running a cell" })),
+        );
+    };
     match kernel.explore(req).await {
         Ok(v) => {
             if v.get("error").is_some() {
@@ -1770,47 +1947,99 @@ async fn explore_dispatch(
     }
 }
 
+async fn explore_as(
+    user: CurrentUser,
+    state: Arc<AppState>,
+    req: serde_json::Value,
+    op: &str,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(id) = req["notebook_id"].as_str() {
+        if let Err(refused) = crate::workspace::check_access(&state, &user, id, false).await {
+            return refused;
+        }
+    }
+    explore_dispatch(state, req, op).await
+}
+
+/// Ask a notebook's kernel about its data: `op` is one of the kernel's explore
+/// operations.
+pub async fn explore(
+    state: &Arc<AppState>,
+    notebook_id: &str,
+    op: &str,
+    mut req: serde_json::Value,
+) -> Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)> {
+    req["notebook_id"] = json!(notebook_id);
+    match explore_dispatch(state.clone(), req, op).await {
+        (StatusCode::OK, Json(value)) => Ok(value),
+        failure => Err(failure),
+    }
+}
+
+/// The saved databases and warehouses: id, name and kind.
+pub fn saved_connections() -> Vec<(String, String, String)> {
+    let databases = load_databases()
+        .into_iter()
+        .map(|c| (c.id, c.name, kind_name(&c.db_type)));
+    let warehouses = load_warehouses()
+        .into_iter()
+        .map(|c| (c.id, c.name, kind_name(&c.warehouse_type)));
+    databases.chain(warehouses).collect()
+}
+
+fn kind_name(kind: &impl Serialize) -> String {
+    let text = serde_json::to_value(kind).unwrap_or_default();
+    text.as_str().unwrap_or_default().to_string()
+}
+
 pub async fn explore_overview(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "overview").await
+    explore_as(user, state, req, "overview").await
 }
 pub async fn explore_schema(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "schema").await
+    explore_as(user, state, req, "schema").await
 }
 pub async fn explore_describe(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "describe").await
+    explore_as(user, state, req, "describe").await
 }
 pub async fn explore_lineage(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "lineage").await
+    explore_as(user, state, req, "lineage").await
 }
 pub async fn explore_page(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "page").await
+    explore_as(user, state, req, "page").await
 }
 pub async fn explore_profile(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "profile").await
+    explore_as(user, state, req, "profile").await
 }
 pub async fn explore_aggregate(
+    user: CurrentUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    explore_dispatch(state, req, "aggregate").await
+    explore_as(user, state, req, "aggregate").await
 }
 
 /// Generate reproducible pandas code for the current Data Explorer view (source
@@ -1960,7 +2189,8 @@ async fn query_via_kernel(
             return Ok((columns, rows));
         }
     }
-    Err("query did not return a table".to_string())
+    // An INSERT or CREATE has no table to show.
+    Ok((vec![], vec![]))
 }
 
 fn js(s: &str) -> String {
@@ -1972,22 +2202,24 @@ fn db_query_py(conn: &crate::db::DatabaseConnection, query: &str) -> Result<Stri
     let host = js(conn.host.as_deref().unwrap_or("localhost"));
     let port = conn.port.unwrap_or(0);
     let user = js(conn.username.as_deref().unwrap_or(""));
-    let pass = js(conn.password.as_deref().unwrap_or(""));
+    // Looked up when the code runs, so that code inserted into a notebook does
+    // not carry the password with it.
+    let pass = format!("prism.secret({})", js(&conn.id));
     let db = js(&conn.database);
     // `q`/`db`/etc are already JSON-encoded, which is a valid Python string
     // literal — embed directly (no json.loads needed).
     match conn.db_type.as_str() {
         "sqlite" => Ok(format!(
-            "import sqlite3, pandas as pd\n_c=sqlite3.connect({db})\n_df=pd.read_sql_query({q}, _c)\n_c.close()\n_df"
+            "import sqlite3\nprism.query(sqlite3.connect({db}), {q})"
         )),
         "duckdb" => Ok(format!(
-            "import duckdb\nduckdb.connect({db}).execute({q}).df()"
+            "try:\n    import duckdb\nexcept ImportError:\n    raise ImportError('DuckDB needs its Python package: pip install duckdb') from None\nprism.query(duckdb.connect({db}), {q})"
         )),
         "postgresql" => Ok(format!(
-            "import pandas as pd\ntry:\n    import pg8000.dbapi as _pg\nexcept ImportError:\n    raise ImportError('PostgreSQL needs pg8000 (BSD): pip install pg8000')\n_c=_pg.connect(host={host}, port={port} or 5432, user={user}, password={pass}, database={db})\n_df=pd.read_sql_query({q}, _c)\n_c.close()\n_df"
+            "try:\n    import pg8000.dbapi as _pg\nexcept ImportError:\n    raise ImportError('PostgreSQL needs pg8000 (BSD): pip install pg8000') from None\nprism.query(_pg.connect(host={host}, port={port} or 5432, user={user}, password={pass}, database={db}), {q})"
         )),
         "mysql" => Ok(format!(
-            "import pandas as pd\ntry:\n    import pymysql as _my\nexcept ImportError:\n    raise ImportError('MySQL needs PyMySQL (MIT): pip install pymysql')\n_c=_my.connect(host={host}, port={port} or 3306, user={user}, password={pass}, database={db})\n_df=pd.read_sql_query({q}, _c)\n_c.close()\n_df"
+            "try:\n    import pymysql as _my\nexcept ImportError:\n    raise ImportError('MySQL needs PyMySQL (MIT): pip install pymysql') from None\nprism.query(_my.connect(host={host}, port={port} or 3306, user={user}, password={pass}, database={db}), {q})"
         )),
         "mongodb" => Err("MongoDB is not a SQL source".to_string()),
         other => Err(format!("unsupported database type: {other}")),
@@ -2064,6 +2296,32 @@ pub struct DatabaseList {
     pub databases: Vec<crate::db::DatabaseConnection>,
 }
 
+/// Write a file only its owner can read: these hold passwords.
+fn write_private(path: &std::path::Path, content: &str) {
+    use std::io::Write;
+    let Some(dir) = path.parent() else { return };
+    let _ = std::fs::create_dir_all(dir);
+    // Temporary files are created owner-only, and keep that when renamed.
+    if let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) {
+        if file.write_all(content.as_bytes()).is_ok() {
+            let _ = file.persist(path);
+        }
+    }
+}
+
+/// The connection without its password, for sending to clients.
+fn without_password(mut conn: crate::db::DatabaseConnection) -> crate::db::DatabaseConnection {
+    conn.password = None;
+    // A connection URL can hold one too: scheme://user:password@host
+    conn.url = conn
+        .url
+        .map(|url| match (url.split_once("://"), url.rfind('@')) {
+            (Some((scheme, _)), Some(at)) => format!("{scheme}://{}", &url[at + 1..]),
+            _ => url,
+        });
+    conn
+}
+
 fn databases_path() -> String {
     format!("{}/.prismnote/databases.json", default_dir())
 }
@@ -2077,17 +2335,13 @@ fn load_databases() -> Vec<crate::db::DatabaseConnection> {
 
 fn save_databases(dbs: &[crate::db::DatabaseConnection]) {
     if let Ok(json) = serde_json::to_string_pretty(dbs) {
-        let path = databases_path();
-        if let Some(dir) = std::path::Path::new(&path).parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, json);
+        write_private(std::path::Path::new(&databases_path()), &json);
     }
 }
 
 pub async fn list_databases() -> Json<DatabaseList> {
     Json(DatabaseList {
-        databases: load_databases(),
+        databases: load_databases().into_iter().map(without_password).collect(),
     })
 }
 
@@ -2098,19 +2352,27 @@ pub async fn create_database(
     req.created_at = chrono::Local::now().to_rfc3339();
 
     if let Err(_) = crate::db::DatabaseManager::validate_connection(&req) {
-        return (StatusCode::BAD_REQUEST, Json(req));
+        return (StatusCode::BAD_REQUEST, Json(without_password(req)));
     }
 
     let mut dbs = load_databases();
     dbs.push(req.clone());
     save_databases(&dbs);
-    (StatusCode::CREATED, Json(req))
+    (StatusCode::CREATED, Json(without_password(req)))
 }
 
 pub async fn test_database(
-    Path(_id): Path<String>,
-    Json(req): Json<crate::db::DatabaseConnection>,
+    Path(id): Path<String>,
+    Json(mut req): Json<crate::db::DatabaseConnection>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    // Clients are not given saved passwords, so they cannot send them back.
+    if req.password.as_deref().unwrap_or("").is_empty() {
+        let saved = load_databases().into_iter().find(|d| d.id == id);
+        // Only for the server it was saved for, or it could be sent elsewhere.
+        if let Some(saved) = saved.filter(|d| d.host == req.host && d.port == req.port) {
+            req.password = saved.password;
+        }
+    }
     match crate::db::DatabaseManager::test_connection(&req).await {
         Ok(message) => (
             StatusCode::OK,
@@ -2382,7 +2644,7 @@ pub async fn create_spark_session(
         shuffle_partitions: 200,
     };
 
-    let mut manager = crate::spark_manager::SparkManager::new();
+    let mut manager = spark().lock().await;
     match manager.create_session(config) {
         Ok(session) => (StatusCode::CREATED, Json(json!(session))),
         Err(e) => (
@@ -2393,7 +2655,7 @@ pub async fn create_spark_session(
 }
 
 pub async fn list_spark_sessions() -> Json<serde_json::Value> {
-    let manager = crate::spark_manager::SparkManager::new();
+    let manager = spark().lock().await;
     let sessions = manager.list_sessions();
     Json(json!({
         "sessions": sessions,
@@ -2404,7 +2666,7 @@ pub async fn list_spark_sessions() -> Json<serde_json::Value> {
 pub async fn get_spark_session(
     Path(app_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::spark_manager::SparkManager::new();
+    let manager = spark().lock().await;
     match manager.get_session(&app_id) {
         Some(session) => (StatusCode::OK, Json(json!(session))),
         None => (
@@ -2459,6 +2721,26 @@ pub struct CreateCloudWarehouseConnectionRequest {
     pub region: Option<String>,
     pub project_id: Option<String>,
     pub account_id: Option<String>,
+    /// Snowflake: the virtual warehouse to run queries on.
+    #[serde(default)]
+    pub warehouse_id: Option<String>,
+    /// Databricks needs `http_path` here, and Athena `s3_staging_dir`.
+    #[serde(default)]
+    pub credentials: std::collections::HashMap<String, String>,
+}
+
+/// The setting a warehouse cannot be queried without, if it is missing.
+fn missing_warehouse_setting(req: &CreateCloudWarehouseConnectionRequest) -> Option<&'static str> {
+    let missing = |value: Option<&String>| value.is_none_or(|v| v.trim().is_empty());
+    let credential = |key: &str| missing(req.credentials.get(key));
+    match req.warehouse_type.as_str() {
+        "databricks" if credential("http_path") => Some("credentials.http_path"),
+        "athena" if credential("s3_staging_dir") => Some("credentials.s3_staging_dir"),
+        "athena" if missing(req.region.as_ref()) => Some("region"),
+        "snowflake" if missing(req.account_id.as_ref()) => Some("account_id"),
+        "bigquery" if missing(req.project_id.as_ref()) => Some("project_id"),
+        _ => None,
+    }
 }
 
 // Cloud warehouse connection persistence (mirrors databases.json).
@@ -2473,12 +2755,18 @@ fn load_warehouses() -> Vec<crate::cloud_warehouse::CloudWarehouseConnection> {
 }
 fn save_warehouses(ws: &[crate::cloud_warehouse::CloudWarehouseConnection]) {
     if let Ok(json) = serde_json::to_string_pretty(ws) {
-        let path = warehouses_path();
-        if let Some(dir) = std::path::Path::new(&path).parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, json);
+        write_private(std::path::Path::new(&warehouses_path()), &json);
     }
+}
+
+/// A warehouse connection as sent to clients: without its secrets.
+fn warehouse_json(conn: crate::cloud_warehouse::CloudWarehouseConnection) -> serde_json::Value {
+    let mut value = json!(conn);
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("password");
+        fields.remove("credentials");
+    }
+    value
 }
 
 /// Generate Python that runs `query` against a cloud warehouse using its official
@@ -2493,7 +2781,7 @@ fn warehouse_query_py(
     let host = js(conn.host.as_deref().unwrap_or(""));
     let port = conn.port.unwrap_or(0);
     let user = js(&conn.username);
-    let pass = js(&conn.password);
+    let pass = format!("prism.secret({})", js(&conn.id)); // see db_query_py
     let db = js(&conn.database);
     let region = js(conn.region.as_deref().unwrap_or(""));
     let project = js(conn.project_id.as_deref().unwrap_or(""));
@@ -2533,6 +2821,10 @@ fn warehouse_query_py(
 pub async fn create_cloud_warehouse_connection(
     Json(req): Json<CreateCloudWarehouseConnectionRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(setting) = missing_warehouse_setting(&req) {
+        let error = format!("{} connections need {setting}", req.warehouse_type);
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": error })));
+    }
     let warehouse_type = match req.warehouse_type.as_str() {
         "snowflake" => crate::cloud_warehouse::CloudWarehouseType::Snowflake,
         "bigquery" => crate::cloud_warehouse::CloudWarehouseType::BigQuery,
@@ -2559,11 +2851,11 @@ pub async fn create_cloud_warehouse_connection(
         database: req.database,
         username: req.username,
         password: req.password,
-        credentials: std::collections::HashMap::new(),
+        credentials: req.credentials,
         region: req.region,
         project_id: req.project_id,
         account_id: req.account_id,
-        warehouse_id: None,
+        warehouse_id: req.warehouse_id,
         timeout_seconds: 30,
         created_at: chrono::Local::now().to_rfc3339(),
     };
@@ -2571,17 +2863,22 @@ pub async fn create_cloud_warehouse_connection(
     let mut ws = load_warehouses();
     ws.push(conn.clone());
     save_warehouses(&ws);
-    (StatusCode::CREATED, Json(json!(conn)))
+    (StatusCode::CREATED, Json(warehouse_json(conn)))
 }
 
 pub async fn list_cloud_warehouse_connections() -> Json<serde_json::Value> {
-    Json(json!({ "connections": load_warehouses() }))
+    let connections: Vec<_> = load_warehouses().into_iter().map(warehouse_json).collect();
+    Json(json!({ "connections": connections }))
 }
 
 pub async fn test_cloud_warehouse_connection(
     Path(_id): Path<String>,
     Json(req): Json<CreateCloudWarehouseConnectionRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(setting) = missing_warehouse_setting(&req) {
+        let error = format!("{} connections need {setting}", req.warehouse_type);
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": error })));
+    }
     let warehouse_type = match req.warehouse_type.as_str() {
         "snowflake" => crate::cloud_warehouse::CloudWarehouseType::Snowflake,
         "bigquery" => crate::cloud_warehouse::CloudWarehouseType::BigQuery,
@@ -2608,11 +2905,11 @@ pub async fn test_cloud_warehouse_connection(
         database: req.database,
         username: req.username,
         password: req.password,
-        credentials: std::collections::HashMap::new(),
+        credentials: req.credentials,
         region: req.region,
         project_id: req.project_id,
         account_id: req.account_id,
-        warehouse_id: None,
+        warehouse_id: req.warehouse_id,
         timeout_seconds: 30,
         created_at: chrono::Local::now().to_rfc3339(),
     };
@@ -2664,10 +2961,19 @@ pub async fn execute_cloud_warehouse_query(
     }
 }
 
+/// A manager that knows the saved connections.
+fn saved_warehouses() -> crate::cloud_warehouse::CloudWarehouseManager {
+    let mut manager = crate::cloud_warehouse::CloudWarehouseManager::new();
+    for connection in load_warehouses() {
+        let _ = manager.add_connection(connection);
+    }
+    manager
+}
+
 pub async fn get_cloud_warehouse_databases(
     Path(id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::cloud_warehouse::CloudWarehouseManager::new();
+    let manager = saved_warehouses();
 
     match manager.get_databases(&id).await {
         Ok(databases) => (StatusCode::OK, Json(json!({"databases": databases}))),
@@ -2681,7 +2987,7 @@ pub async fn get_cloud_warehouse_databases(
 pub async fn get_cloud_warehouse_tables(
     Path((id, database)): Path<(String, String)>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::cloud_warehouse::CloudWarehouseManager::new();
+    let manager = saved_warehouses();
 
     match manager.get_tables(&id, &database).await {
         Ok(tables) => (StatusCode::OK, Json(json!({"tables": tables}))),
@@ -2696,7 +3002,7 @@ pub async fn estimate_cloud_query_cost(
     Path(id): Path<String>,
     Json(req): Json<ExecuteSQLRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::cloud_warehouse::CloudWarehouseManager::new();
+    let manager = saved_warehouses();
 
     match manager.estimate_query_cost(&id, &req.query) {
         Ok(estimate) => (StatusCode::OK, Json(json!(estimate))),
@@ -2708,6 +3014,23 @@ pub async fn estimate_cloud_query_cost(
 }
 
 // AI Training and fine-tuning
+
+/// Jobs and endpoints started since the server did.
+fn training() -> &'static tokio::sync::Mutex<crate::ai_training::AITrainingManager> {
+    static MANAGER: std::sync::OnceLock<tokio::sync::Mutex<crate::ai_training::AITrainingManager>> =
+        std::sync::OnceLock::new();
+    MANAGER.get_or_init(|| {
+        let key = std::env::var("RUNPOD_API_KEY").ok();
+        tokio::sync::Mutex::new(crate::ai_training::AITrainingManager::new(key))
+    })
+}
+
+/// Spark sessions registered since the server started.
+fn spark() -> &'static tokio::sync::Mutex<crate::spark_manager::SparkManager> {
+    static MANAGER: std::sync::OnceLock<tokio::sync::Mutex<crate::spark_manager::SparkManager>> =
+        std::sync::OnceLock::new();
+    MANAGER.get_or_init(|| tokio::sync::Mutex::new(crate::spark_manager::SparkManager::new()))
+}
 #[derive(Deserialize)]
 pub struct CreateFineTuningJobRequest {
     pub model_name: String,
@@ -2756,8 +3079,7 @@ pub async fn create_fine_tuning_job(
         save_steps: 500,
     };
 
-    let mut manager =
-        crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let mut manager = training().lock().await;
 
     match manager.create_fine_tuning_job(config) {
         Ok(job) => (StatusCode::CREATED, Json(json!(job))),
@@ -2769,7 +3091,7 @@ pub async fn create_fine_tuning_job(
 }
 
 pub async fn list_fine_tuning_jobs() -> Json<serde_json::Value> {
-    let manager = crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let manager = training().lock().await;
     let jobs = manager.list_jobs();
     Json(json!({"jobs": jobs}))
 }
@@ -2777,7 +3099,7 @@ pub async fn list_fine_tuning_jobs() -> Json<serde_json::Value> {
 pub async fn get_fine_tuning_job(
     Path(job_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let manager = training().lock().await;
 
     match manager.get_job(&job_id) {
         Some(job) => (StatusCode::OK, Json(json!(job))),
@@ -2788,26 +3110,10 @@ pub async fn get_fine_tuning_job(
     }
 }
 
-pub async fn start_fine_tuning_job(
-    Path(job_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let mut manager =
-        crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
-
-    match manager.start_job(&job_id).await {
-        Ok(job) => (StatusCode::OK, Json(json!(job))),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": e.to_string()})),
-        ),
-    }
-}
-
 pub async fn cancel_fine_tuning_job(
     Path(job_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let mut manager =
-        crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let mut manager = training().lock().await;
 
     match manager.cancel_job(&job_id).await {
         Ok(_) => (StatusCode::OK, Json(json!({"status": "cancelled"}))),
@@ -2819,7 +3125,7 @@ pub async fn cancel_fine_tuning_job(
 }
 
 pub async fn list_model_checkpoints(Path(job_id): Path<String>) -> Json<serde_json::Value> {
-    let manager = crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let manager = training().lock().await;
     let checkpoints = manager.list_checkpoints(&job_id);
     Json(json!({"checkpoints": checkpoints}))
 }
@@ -2827,8 +3133,7 @@ pub async fn list_model_checkpoints(Path(job_id): Path<String>) -> Json<serde_js
 pub async fn deploy_inference_endpoint(
     Path(checkpoint_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let mut manager =
-        crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let mut manager = training().lock().await;
 
     match manager.deploy_endpoint(&checkpoint_id).await {
         Ok(endpoint) => (StatusCode::CREATED, Json(json!(endpoint))),
@@ -2840,7 +3145,7 @@ pub async fn deploy_inference_endpoint(
 }
 
 pub async fn list_inference_endpoints() -> Json<serde_json::Value> {
-    let manager = crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let manager = training().lock().await;
     let endpoints = manager.list_endpoints();
     Json(json!({"endpoints": endpoints}))
 }
@@ -2848,8 +3153,7 @@ pub async fn list_inference_endpoints() -> Json<serde_json::Value> {
 pub async fn delete_inference_endpoint(
     Path(endpoint_id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let mut manager =
-        crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let mut manager = training().lock().await;
 
     match manager.delete_endpoint(&endpoint_id).await {
         Ok(_) => (StatusCode::NO_CONTENT, Json(json!({"status": "deleted"}))),
@@ -2861,7 +3165,7 @@ pub async fn delete_inference_endpoint(
 }
 
 pub async fn get_runpod_instances() -> (StatusCode, Json<serde_json::Value>) {
-    let manager = crate::ai_training::AITrainingManager::new(std::env::var("RUNPOD_API_KEY").ok());
+    let manager = training().lock().await;
 
     match manager.get_runpod_instances().await {
         Ok(instances) => (StatusCode::OK, Json(json!({"instances": instances}))),
@@ -2873,163 +3177,85 @@ pub async fn get_runpod_instances() -> (StatusCode, Json<serde_json::Value>) {
 }
 
 // Realtime collaboration endpoints
+// Files kept with a notebook. Sent and received as they are, not as JSON.
+fn notebook_files(state: &AppState) -> crate::file_manager::FileManager {
+    let notebooks = std::path::Path::new(&state.notebooks_dir);
+    let base = notebooks.parent().unwrap_or(std::path::Path::new("."));
+    crate::file_manager::FileManager::new(base.to_path_buf())
+}
+
+type FileFailure = (StatusCode, Json<serde_json::Value>);
+
+fn file_failure(status: StatusCode, message: String) -> FileFailure {
+    (status, Json(json!({ "error": message })))
+}
+
 #[derive(Deserialize)]
-pub struct JoinCollaborationRequest {
-    pub notebook_id: String,
-    pub user_id: String,
-    pub user_name: String,
-}
-
-pub async fn join_collaboration(
-    Json(req): Json<JoinCollaborationRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "joined",
-            "session_id": Uuid::new_v4().to_string(),
-            "notebook_id": req.notebook_id,
-            "user_id": req.user_id,
-            "message": "Real-time collaboration session started (v0.4 feature)"
-        })),
-    )
-}
-
-pub async fn get_active_collaborators(
-    Path(notebook_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "notebook_id": notebook_id,
-            "collaborators": [],
-            "feature_status": "WebSocket infrastructure ready for v0.4"
-        })),
-    )
-}
-
-pub async fn post_comment(
-    Path(notebook_id): Path<String>,
-    Json(req): Json<serde_json::Value>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let comment_id = Uuid::new_v4().to_string();
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "comment_id": comment_id,
-            "notebook_id": notebook_id,
-            "cell_id": req.get("cell_id"),
-            "content": req.get("content"),
-            "author_id": req.get("author_id"),
-            "created_at": chrono::Local::now().to_rfc3339(),
-            "feature_status": "Comments infrastructure ready for v0.4"
-        })),
-    )
-}
-
-// File upload/download endpoints
-#[derive(Deserialize)]
-pub struct FileUploadRequest {
+pub struct UploadQuery {
     pub filename: String,
-    pub content: String,
-    pub mime_type: String,
 }
 
+/// `POST /notebooks/:id/files?filename=data.csv` with the file as the body.
 pub async fn upload_file(
     State(state): State<Arc<AppState>>,
     Path(notebook_id): Path<String>,
-    Json(req): Json<FileUploadRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let content_bytes = req.content.into_bytes();
-    let file_manager = crate::file_manager::FileManager::new(
-        std::path::PathBuf::from(&state.notebooks_dir)
-            .parent()
-            .unwrap_or(&std::path::PathBuf::from("."))
-            .to_path_buf(),
-    );
-
-    match file_manager
-        .upload_file(
-            &notebook_id,
-            &req.filename,
-            content_bytes,
-            req.mime_type,
-            "user".to_string(),
-        )
-        .await
-    {
-        Ok(metadata) => (
-            StatusCode::CREATED,
-            Json(
-                serde_json::to_value(&metadata).unwrap_or(json!({"error": "serialization failed"})),
-            ),
-        ),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+    Query(query): Query<UploadQuery>,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<crate::file_manager::FileMetadata>), FileFailure> {
+    if !notebook_exists(&state, &notebook_id) {
+        return Err(file_failure(
+            StatusCode::NOT_FOUND,
+            "Save the notebook first".to_string(),
+        ));
     }
+    let saved = notebook_files(&state)
+        .upload_file(&notebook_id, &query.filename, &body)
+        .await
+        .map_err(|e| file_failure(StatusCode::BAD_REQUEST, e))?;
+    Ok((StatusCode::CREATED, Json(saved)))
 }
 
 pub async fn download_file(
     State(state): State<Arc<AppState>>,
     Path((notebook_id, file_id)): Path<(String, String)>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let file_manager = crate::file_manager::FileManager::new(
-        std::path::PathBuf::from(&state.notebooks_dir)
-            .parent()
-            .unwrap_or(&std::path::PathBuf::from("."))
-            .to_path_buf(),
-    );
-
-    match file_manager.download_file(&notebook_id, &file_id).await {
-        Ok(_content) => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "success",
-                "file_id": file_id,
-                "notebook_id": notebook_id
-            })),
-        ),
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e}))),
-    }
+) -> Result<axum::response::Response, FileFailure> {
+    let (name, content) = notebook_files(&state)
+        .download_file(&notebook_id, &file_id)
+        .await
+        .map_err(|e| file_failure(StatusCode::NOT_FOUND, e))?;
+    let name = urlencoding::encode(&name).into_owned();
+    axum::response::Response::builder()
+        // Never shown as a page of this site, whatever is in it.
+        .header("content-type", "application/octet-stream")
+        .header("x-content-type-options", "nosniff")
+        .header(
+            "content-disposition",
+            format!("attachment; filename*=UTF-8''{name}"),
+        )
+        .body(axum::body::Body::from(content))
+        .map_err(|e| file_failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 pub async fn list_files(
     State(state): State<Arc<AppState>>,
     Path(notebook_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let file_manager = crate::file_manager::FileManager::new(
-        std::path::PathBuf::from(&state.notebooks_dir)
-            .parent()
-            .unwrap_or(&std::path::PathBuf::from("."))
-            .to_path_buf(),
-    );
-
-    match file_manager.list_files(&notebook_id).await {
-        Ok(files) => (
-            StatusCode::OK,
-            Json(json!({
-                "notebook_id": notebook_id,
-                "files": files
-            })),
-        ),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))),
-    }
+) -> Result<Json<serde_json::Value>, FileFailure> {
+    let files = notebook_files(&state)
+        .list_files(&notebook_id)
+        .await
+        .map_err(|e| file_failure(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({ "notebook_id": notebook_id, "files": files })))
 }
 
 pub async fn delete_file(
     State(state): State<Arc<AppState>>,
     Path((notebook_id, file_id)): Path<(String, String)>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let file_manager = crate::file_manager::FileManager::new(
-        std::path::PathBuf::from(&state.notebooks_dir)
-            .parent()
-            .unwrap_or(&std::path::PathBuf::from("."))
-            .to_path_buf(),
-    );
-
-    match file_manager.delete_file(&notebook_id, &file_id).await {
-        Ok(_) => (StatusCode::NO_CONTENT, Json(json!({"status": "deleted"}))),
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e}))),
-    }
+) -> Result<StatusCode, FileFailure> {
+    notebook_files(&state)
+        .delete_file(&notebook_id, &file_id)
+        .await
+        .map_err(|e| file_failure(StatusCode::NOT_FOUND, e))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // Cloud storage endpoints
@@ -3394,124 +3620,7 @@ pub async fn github_status(
 }
 
 // Output zoom and fullscreen endpoints
-#[derive(Deserialize)]
-pub struct ZoomRequest {
-    pub zoom_level: f32,
-}
-
-pub async fn set_output_zoom(
-    Path(cell_id): Path<String>,
-    Json(req): Json<ZoomRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let renderer = crate::output_renderer::OutputRenderer::new();
-    let clamped_zoom = renderer.set_zoom(1.0, req.zoom_level - 1.0);
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "cell_id": cell_id,
-            "zoom_level": clamped_zoom,
-            "min_zoom": renderer.min_zoom,
-            "max_zoom": renderer.max_zoom
-        })),
-    )
-}
-
-pub async fn fullscreen_output(
-    Path(output_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "output_id": output_id,
-            "status": "fullscreen_ready",
-            "features": [
-                "Zoom in/out with +/- buttons",
-                "Pan with mouse drag",
-                "Download as image",
-                "Copy to clipboard",
-                "Auto-fit width"
-            ],
-            "keyboard_shortcuts": {
-                "plus": "Zoom in",
-                "minus": "Zoom out",
-                "0": "Reset zoom",
-                "f": "Fit to width",
-                "esc": "Exit fullscreen"
-            }
-        })),
-    )
-}
-
-pub async fn reset_output_zoom(
-    Path(cell_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "cell_id": cell_id,
-            "zoom_level": 1.0,
-            "status": "reset"
-        })),
-    )
-}
-
 // Typography and display settings
-#[derive(Deserialize)]
-pub struct DisplaySettingsRequest {
-    pub font_size: Option<u32>,
-    pub font_family: Option<String>,
-    pub line_height: Option<f32>,
-    pub theme: Option<String>,
-}
-
-pub async fn get_display_settings() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "font_size": 14,
-            "font_family": "Roboto Mono",
-            "line_height": 1.6,
-            "theme": "dark",
-            "available_fonts": {
-                "mac_only": {
-                    "warning": "MACOS ONLY - Not available on Linux/Windows",
-                    "fonts": ["Monaco", "Menlo", "SF Mono"]
-                },
-                "cross_platform": {
-                    "note": "Available on Windows, macOS, and Linux",
-                    "fonts": [
-                        "Courier New",
-                        "Inconsolata",
-                        "Roboto Mono",
-                        "Source Code Pro",
-                        "JetBrains Mono",
-                        "IBM Plex Mono",
-                        "Cascadia Code"
-                    ]
-                }
-            },
-            "current_platform_recommendation": "Roboto Mono (cross-platform) or Cascadia Code",
-            "note": "If you select a macOS-only font on Linux/Windows, the system will automatically fallback to Courier New or system monospace"
-        })),
-    )
-}
-
-pub async fn update_display_settings(
-    Json(req): Json<DisplaySettingsRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "font_size": req.font_size.unwrap_or(14),
-            "font_family": req.font_family.unwrap_or("Monaco".to_string()),
-            "line_height": req.line_height.unwrap_or(1.6),
-            "theme": req.theme.unwrap_or("dark".to_string()),
-            "status": "settings_updated"
-        })),
-    )
-}
-
 pub async fn get_mac_compatible_fonts() -> (StatusCode, Json<serde_json::Value>) {
     (
         StatusCode::OK,
@@ -3617,158 +3726,8 @@ pub async fn get_mac_compatible_fonts() -> (StatusCode, Json<serde_json::Value>)
 }
 
 // Kubernetes deployment endpoints
-pub async fn get_k8s_manifest() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "manifest_generated",
-            "feature_status": "Kubernetes deployment ready for v1.0",
-            "includes": ["Deployment", "Service", "Ingress"],
-            "resources": ["CPU requests/limits", "Memory requests/limits"],
-            "note": "Multi-tenant Kubernetes support coming v1.0"
-        })),
-    )
-}
-
-pub async fn deploy_to_k8s(
-    Json(_req): Json<serde_json::Value>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "status": "deploying",
-            "feature_status": "Kubernetes deployment coming v1.0",
-            "namespace": "default",
-            "message": "Use kubectl apply -f manifest.yaml to deploy"
-        })),
-    )
-}
-
-pub async fn get_k8s_pods() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "pods": [],
-            "feature_status": "Pod monitoring coming v1.0"
-        })),
-    )
-}
-
-pub async fn get_docker_compose() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "docker_compose": crate::k8s_deployment::DockerManager::generate_docker_compose(),
-            "status": "compose_generated",
-            "usage": "docker-compose up -d"
-        })),
-    )
-}
-
 // dbt integration endpoints
-pub async fn list_dbt_models(
-    Path(_notebook_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "models": [],
-            "feature_status": "dbt integration ready for v1.0"
-        })),
-    )
-}
-
-pub async fn run_dbt_models(
-    Path(_notebook_id): Path<String>,
-    Json(_req): Json<serde_json::Value>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "status": "running",
-            "feature_status": "dbt execution ready for v1.0",
-            "message": "Configure dbt project path in settings"
-        })),
-    )
-}
-
-pub async fn run_dbt_tests(
-    Path(_notebook_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "tests_passed": 0,
-            "tests_failed": 0,
-            "feature_status": "dbt testing ready for v1.0"
-        })),
-    )
-}
-
-pub async fn get_dbt_project_yml() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "project_yml": crate::dbt_integration::DbtManager::generate_profiles_yml(),
-            "feature_status": "dbt configuration ready for v1.0"
-        })),
-    )
-}
-
 // Airflow integration endpoints
-pub async fn list_airflow_dags() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "dags": [],
-            "feature_status": "Airflow integration ready for v1.0"
-        })),
-    )
-}
-
-pub async fn trigger_airflow_dag(
-    Path(_dag_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "status": "triggered",
-            "feature_status": "Airflow DAG execution ready for v1.0",
-            "message": "Configure Airflow URL in settings"
-        })),
-    )
-}
-
-pub async fn get_airflow_dag_status(
-    Path(_dag_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "dag_id": _dag_id,
-            "status": "unknown",
-            "feature_status": "Airflow monitoring ready for v1.0"
-        })),
-    )
-}
-
-pub async fn generate_airflow_dag(
-    Json(req): Json<serde_json::Value>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let dag_name = req
-        .get("dag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("new_dag");
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "dag_code": crate::airflow_integration::AirflowManager::generate_python_dag(dag_name),
-            "feature_status": "Airflow DAG generation ready for v1.0"
-        })),
-    )
-}
-
 // Docker container code execution endpoints
 pub async fn list_docker_containers() -> (StatusCode, Json<serde_json::Value>) {
     let executor = crate::docker_executor::DockerExecutor::new(None);
@@ -4204,691 +4163,15 @@ pub async fn sandbox_availability() -> (StatusCode, Json<serde_json::Value>) {
 }
 
 // Global Search endpoints
-#[derive(Deserialize)]
-pub struct SearchRequest {
-    pub query: String,
-    pub filters: Vec<String>,
-}
-
-#[derive(Serialize)]
-pub struct SearchResponse {
-    pub results: Vec<crate::search_engine::SearchResult>,
-    pub total: usize,
-    pub execution_time_ms: u64,
-}
-
-pub async fn search_notebooks(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<SearchRequest>,
-) -> (StatusCode, Json<SearchResponse>) {
-    let start = std::time::Instant::now();
-
-    // Load all notebooks
-    let mut all_items = Vec::new();
-    for (path, nb) in crate::files::list_notebooks(&state.notebooks_dir) {
-        let path = path.to_string_lossy().to_string();
-        let item = |id, title, content, context| crate::search_engine::SearchableItem {
-            id,
-            title,
-            category: crate::search_engine::SearchCategory::Notebook,
-            content,
-            context,
-            path: Some(path.clone()),
-            timestamp: Some(chrono::Utc::now()),
-        };
-        all_items.push(item(
-            nb.id.clone(),
-            nb.name.clone(),
-            format!("Notebook: {}", nb.name),
-            None,
-        ));
-        for (idx, cell) in nb.cells.iter().enumerate() {
-            let content = cell.source.join("");
-            if !content.is_empty() {
-                all_items.push(item(
-                    format!("{}-cell-{}", nb.id, idx),
-                    format!("Cell {} in {}", idx + 1, nb.name),
-                    content,
-                    Some(nb.name.clone()),
-                ));
-            }
-        }
-    }
-
-    // Simple text-based search (full Tantivy implementation in next iteration)
-    let query_lower = req.query.to_lowercase();
-    let mut results: Vec<crate::search_engine::SearchResult> = all_items
-        .iter()
-        .filter_map(|item| {
-            let title_match = item.title.to_lowercase().contains(&query_lower);
-            let content_match = item.content.to_lowercase().contains(&query_lower);
-            let context_match = item
-                .context
-                .as_ref()
-                .map(|c| c.to_lowercase().contains(&query_lower))
-                .unwrap_or(false);
-
-            if title_match || content_match || context_match {
-                let mut score = 0.5;
-                if title_match {
-                    score += 0.3;
-                }
-                if content_match {
-                    score += 0.1;
-                }
-                if context_match {
-                    score += 0.1;
-                }
-
-                // Check filters
-                let category_str = item.category.to_string();
-                let matches_filter = req.filters.is_empty() || req.filters.contains(&category_str);
-
-                if matches_filter {
-                    Some(crate::search_engine::SearchResult {
-                        id: item.id.clone(),
-                        title: item.title.clone(),
-                        category: item.category.clone(),
-                        content: item.content.clone(),
-                        context: item.context.clone(),
-                        path: item.path.clone(),
-                        timestamp: item.timestamp.map(|t| t.to_rfc3339()),
-                        score: (score as f32).min(1.0),
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // Sort by score (descending)
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let total = results.len();
-    let execution_time_ms = start.elapsed().as_millis() as u64;
-
-    (
-        StatusCode::OK,
-        Json(SearchResponse {
-            results,
-            total,
-            execution_time_ms,
-        }),
-    )
-}
-
 // ════════════════════════════════════════════════════════════════════════════
 // Authentication Endpoints (v1.2.0)
 // ════════════════════════════════════════════════════════════════════════════
 
-use crate::enterprise_auth::{EnterpriseAuthManager, UserRole};
-use std::collections::HashMap;
-
-#[derive(Deserialize)]
-pub struct RegisterRequest {
-    pub email: String,
-    pub password: String,
-    pub display_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct LoginRequest {
-    pub email: String,
-    pub password: String,
-}
-
-#[derive(Serialize)]
-pub struct AuthResponse {
-    pub access_token: String,
-    pub refresh_token: Option<String>,
-    pub token_type: String,
-    pub expires_in: u32,
-    pub user: UserResponse,
-}
-
-#[derive(Serialize)]
-pub struct UserResponse {
-    pub user_id: String,
-    pub email: String,
-    pub display_name: String,
-    pub roles: Vec<String>,
-}
-
-#[derive(Clone)]
-pub struct User {
-    pub user_id: String,
-    pub email: String,
-    pub password_hash: String,
-    pub display_name: String,
-    pub created_at: String,
-}
-
-pub async fn auth_register(
-    Json(req): Json<RegisterRequest>,
-) -> Result<Json<AuthResponse>, (StatusCode, String)> {
-    // Validate email format
-    if !req.email.contains('@') {
-        return Err((StatusCode::BAD_REQUEST, "Invalid email format".to_string()));
-    }
-
-    // Validate password length (minimum 12 characters)
-    if req.password.len() < 12 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Password must be at least 12 characters".to_string(),
-        ));
-    }
-
-    // Hash password with bcrypt
-    let password_hash = bcrypt::hash(&req.password, 12)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Create user
-    let user_id = format!("user-{}", Uuid::new_v4());
-    let display_name = req
-        .display_name
-        .unwrap_or_else(|| req.email.split('@').next().unwrap_or("User").to_string());
-
-    // Generate JWT using the configured JWT_SECRET (fails fast if unset — see
-    // crate::middleware::auth::get_jwt_secret)
-    let auth_manager = EnterpriseAuthManager::new(crate::middleware::auth::get_jwt_secret());
-    let jwt_token = auth_manager
-        .generate_jwt(&user_id, &req.email, &[UserRole::Member])
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    Ok(Json(AuthResponse {
-        access_token: jwt_token.access_token,
-        refresh_token: jwt_token.refresh_token,
-        token_type: jwt_token.token_type,
-        expires_in: jwt_token.expires_in,
-        user: UserResponse {
-            user_id,
-            email: req.email,
-            display_name,
-            roles: vec!["Member".to_string()],
-        },
-    }))
-}
-
-pub async fn auth_login(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<LoginRequest>,
-) -> Result<Json<AuthResponse>, (StatusCode, String)> {
-    // For now, just validate that we have email and password
-    if !req.email.contains('@') {
-        let event = crate::audit::AuditEvent::new(
-            "unknown".to_string(),
-            crate::audit::ACTION_FAILED_LOGIN.to_string(),
-        )
-        .with_error("Invalid email format");
-        let _ = crate::audit::log_event(&state.db_pool, event).await;
-        return Err((StatusCode::BAD_REQUEST, "Invalid email format".to_string()));
-    }
-
-    if req.password.len() < 8 {
-        let event = crate::audit::AuditEvent::new(
-            req.email.clone(),
-            crate::audit::ACTION_FAILED_LOGIN.to_string(),
-        )
-        .with_error("Invalid credentials");
-        let _ = crate::audit::log_event(&state.db_pool, event).await;
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "Invalid email or password".to_string(),
-        ));
-    }
-
-    // Generate JWT for now (will be tied to user database later)
-    let user_id = format!("user-{}", Uuid::new_v4());
-    let auth_manager = EnterpriseAuthManager::new(crate::middleware::auth::get_jwt_secret());
-    let jwt_token = auth_manager
-        .generate_jwt(&user_id, &req.email, &[UserRole::Member])
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Log successful login
-    let event =
-        crate::audit::AuditEvent::new(user_id.clone(), crate::audit::ACTION_LOGIN.to_string())
-            .with_details(json!({ "email": req.email }));
-    let _ = crate::audit::log_event(&state.db_pool, event).await;
-
-    Ok(Json(AuthResponse {
-        access_token: jwt_token.access_token,
-        refresh_token: jwt_token.refresh_token,
-        token_type: jwt_token.token_type,
-        expires_in: jwt_token.expires_in,
-        user: UserResponse {
-            user_id,
-            email: req.email.clone(),
-            display_name: req.email.split('@').next().unwrap_or("User").to_string(),
-            roles: vec!["Member".to_string()],
-        },
-    }))
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// Google OAuth (v1.3.0)
-// ════════════════════════════════════════════════════════════════════════════
-
-#[derive(Deserialize)]
-pub struct GoogleOAuthRequest {
-    pub credential: String,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct GoogleTokenPayload {
-    pub iss: String,
-    pub azp: Option<String>,
-    pub aud: String,
-    pub sub: String,
-    pub email: String,
-    pub email_verified: bool,
-    pub at_hash: Option<String>,
-    pub iat: i64,
-    pub exp: i64,
-    pub name: Option<String>,
-    pub picture: Option<String>,
-    pub given_name: Option<String>,
-    pub family_name: Option<String>,
-}
-
-pub async fn auth_google(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<GoogleOAuthRequest>,
-) -> Result<Json<AuthResponse>, (StatusCode, String)> {
-    // Decode and verify Google JWT token (ID token)
-    // For production, use Google's official verification: https://github.com/googleapis/google-api-rust-client
-    // For now, we'll do basic validation
-
-    use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
-
-    // Get Google's public keys
-    let client = reqwest::Client::new();
-    let jwks_uri = "https://www.googleapis.com/oauth2/v3/certs";
-
-    let resp = client
-        .get(jwks_uri)
-        .send()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let jwks: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Decode the JWT header to get the key ID
-    let header = jsonwebtoken::decode_header(&req.credential)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid token format".to_string()))?;
-
-    let kid = header.kid.ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            "Missing key ID in token".to_string(),
-        )
-    })?;
-
-    // Find the matching public key
-    let keys = jwks.get("keys").and_then(|k| k.as_array()).ok_or_else(|| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Invalid JWKS response".to_string(),
-        )
-    })?;
-
-    let key_data = keys
-        .iter()
-        .find(|k| k.get("kid").and_then(|v| v.as_str()) == Some(&kid))
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Key not found".to_string()))?;
-
-    // Build PEM key from JWK
-    let n = key_data
-        .get("n")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid key format".to_string()))?;
-    let e = key_data
-        .get("e")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid key format".to_string()))?;
-
-    // Create RSA key from n and e
-    let key_str = format!(
-        "-----BEGIN RSA PUBLIC KEY-----\n{}\n{}-----END RSA PUBLIC KEY-----",
-        n, e
-    );
-    let decoding_key = DecodingKey::from_rsa_components(n, e)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid RSA key".to_string()))?;
-
-    // Verify and decode the token
-    let token_data = decode::<GoogleTokenPayload>(
-        &req.credential,
-        &decoding_key,
-        &Validation::new(Algorithm::RS256),
-    )
-    .map_err(|e| {
-        tracing::error!("Token verification failed: {}", e);
-        (StatusCode::UNAUTHORIZED, "Invalid token".to_string())
-    })?;
-
-    let payload = token_data.claims;
-
-    // Verify email is verified
-    if !payload.email_verified {
-        return Err((StatusCode::UNAUTHORIZED, "Email not verified".to_string()));
-    }
-
-    // Create or get user
-    let user_id = format!("google-{}", payload.sub);
-    let display_name = payload
-        .name
-        .clone()
-        .or(payload.given_name.clone())
-        .unwrap_or_else(|| {
-            payload
-                .email
-                .split('@')
-                .next()
-                .unwrap_or("User")
-                .to_string()
-        });
-
-    // Generate JWT
-    let auth_manager = EnterpriseAuthManager::new(crate::middleware::auth::get_jwt_secret());
-    let jwt_token = auth_manager
-        .generate_jwt(&user_id, &payload.email, &[UserRole::Member])
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Log successful login
-    let event =
-        crate::audit::AuditEvent::new(user_id.clone(), crate::audit::ACTION_LOGIN.to_string())
-            .with_details(json!({ "email": &payload.email, "provider": "google" }));
-    let _ = crate::audit::log_event(&state.db_pool, event).await;
-
-    Ok(Json(AuthResponse {
-        access_token: jwt_token.access_token,
-        refresh_token: jwt_token.refresh_token,
-        token_type: jwt_token.token_type,
-        expires_in: jwt_token.expires_in,
-        user: UserResponse {
-            user_id,
-            email: payload.email,
-            display_name,
-            roles: vec!["Member".to_string()],
-        },
-    }))
-}
-
-#[derive(Serialize)]
-pub struct CsrfTokenResponse {
-    pub token: String,
-    pub expires_in: u32,
-}
-
-pub async fn get_csrf_token() -> Json<CsrfTokenResponse> {
-    Json(CsrfTokenResponse {
-        token: format!("csrf-{}", Uuid::new_v4()),
-        expires_in: 3600,
-    })
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// Authenticated Endpoint Examples (v1.2.0)
-// ════════════════════════════════════════════════════════════════════════════
-
-use crate::middleware::{
-    check_notebook_owner, check_notebook_permission, CurrentUser, NotebookPermission,
-};
-
-#[derive(Serialize)]
-pub struct AuthenticatedResponse {
-    pub message: String,
-    pub user_id: String,
-    pub email: String,
-    pub roles: Vec<String>,
-}
-
-/// Example: Get current user info (requires authentication)
-pub async fn get_me(user: CurrentUser) -> Json<AuthenticatedResponse> {
-    Json(AuthenticatedResponse {
-        message: "Successfully authenticated".to_string(),
-        user_id: user.user_id,
-        email: user.email,
-        roles: user.roles,
-    })
-}
-
-/// Example: List notebooks with authentication
-pub async fn list_notebooks_authenticated(
-    user: CurrentUser,
-    State(state): State<Arc<AppState>>,
-) -> Json<AuthenticatedResponse> {
-    // Future: Filter notebooks by user's access permissions
-    tracing::info!("User {} listed notebooks", user.user_id);
-
-    Json(AuthenticatedResponse {
-        message: format!("Notebooks listed for {}", user.email),
-        user_id: user.user_id,
-        email: user.email,
-        roles: user.roles,
-    })
-}
-
-#[derive(Deserialize)]
-pub struct LogoutRequest {
-    pub session_id: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct LogoutResponse {
-    pub message: String,
-    pub user_id: String,
-}
-
-/// Example: Logout endpoint (requires authentication)
-pub async fn logout(
-    user: CurrentUser,
-    State(state): State<Arc<AppState>>,
-    Json(_req): Json<LogoutRequest>,
-) -> (StatusCode, Json<LogoutResponse>) {
-    let user_id = user.user_id.clone();
-
-    // Log logout event
-    let event =
-        crate::audit::AuditEvent::new(user_id.clone(), crate::audit::ACTION_LOGOUT.to_string());
-    let _ = crate::audit::log_event(&state.db_pool, event).await;
-
-    tracing::info!("User {} logged out", user_id);
-
-    (
-        StatusCode::OK,
-        Json(LogoutResponse {
-            message: "Successfully logged out".to_string(),
-            user_id,
-        }),
-    )
-}
-
-#[derive(Serialize)]
-pub struct SessionInfo {
-    pub session_id: String,
-    pub user_id: String,
-    pub created_at: String,
-    pub expires_at: String,
-    pub ip_address: Option<String>,
-    pub user_agent: Option<String>,
-}
-
-/// List user's active sessions
-pub async fn list_sessions(user: CurrentUser) -> (StatusCode, Json<Vec<SessionInfo>>) {
-    // Future: Query sessions from database
-    // For now, return a mock response showing current session
-    let session = SessionInfo {
-        session_id: format!("sess-{}", Uuid::new_v4()),
-        user_id: user.user_id,
-        created_at: chrono::Local::now().to_rfc3339(),
-        expires_at: (chrono::Local::now() + chrono::Duration::hours(8)).to_rfc3339(),
-        ip_address: None,
-        user_agent: None,
-    };
-
-    (StatusCode::OK, Json(vec![session]))
-}
-
-/// Revoke a specific session
-pub async fn revoke_session_endpoint(
-    user: CurrentUser,
-    Path(session_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    // Future: Revoke session from database
-    tracing::info!("User {} revoked session {}", user.user_id, session_id);
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "message": "Session revoked",
-            "session_id": session_id,
-        })),
-    )
-}
+use crate::middleware::{check_notebook_owner, CurrentUser};
 
 // ════════════════════════════════════════════════════════════════════════════
 // Ownership-Protected Notebook Endpoints (Phase 3.2)
 // ════════════════════════════════════════════════════════════════════════════
-
-/// Get a notebook (requires read permission)
-pub async fn get_notebook_secure(
-    user: CurrentUser,
-    Path(id): Path<String>,
-    State(state): State<Arc<AppState>>,
-) -> Result<(StatusCode, Json<Option<Notebook>>), (StatusCode, String)> {
-    // Check permission
-    match check_notebook_permission(&state.db_pool, &user.user_id, &id).await {
-        Ok(perm) if perm.can_read() => {
-            tracing::info!("User {} reading notebook {}", user.user_id, id);
-
-            // Fetch notebook (same logic as before)
-            let path = notebook_file(&state, &id);
-            match std::fs::read_to_string(&path) {
-                Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
-                    Ok(ipynb) => match crate::files::from_ipynb(ipynb, &id) {
-                        Ok(nb) => Ok((StatusCode::OK, Json(Some(nb)))),
-                        Err(_) => Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(None))),
-                    },
-                    Err(_) => Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(None))),
-                },
-                Err(_) => Ok((StatusCode::NOT_FOUND, Json(None))),
-            }
-        }
-        _ => {
-            tracing::warn!("User {} denied access to notebook {}", user.user_id, id);
-            Err((StatusCode::FORBIDDEN, "Access denied".to_string()))
-        }
-    }
-}
-
-/// Update a notebook (requires write permission)
-pub async fn update_notebook_secure(
-    user: CurrentUser,
-    Path(id): Path<String>,
-    State(state): State<Arc<AppState>>,
-    Json(notebook): Json<Notebook>,
-) -> Result<(StatusCode, Json<Notebook>), (StatusCode, String)> {
-    // Check permission
-    match check_notebook_permission(&state.db_pool, &user.user_id, &id).await {
-        Ok(perm) if perm.can_write() => {
-            tracing::info!("User {} updating notebook {}", user.user_id, id);
-
-            // Save notebook (same logic as before)
-            let path = notebook_file(&state, &id);
-            let ipynb = crate::files::to_ipynb(&notebook);
-            std::fs::write(
-                &path,
-                serde_json::to_string_pretty(&ipynb).unwrap_or_default(),
-            )
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            Ok((StatusCode::OK, Json(notebook)))
-        }
-        _ => {
-            tracing::warn!(
-                "User {} denied write access to notebook {}",
-                user.user_id,
-                id
-            );
-            Err((StatusCode::FORBIDDEN, "Access denied".to_string()))
-        }
-    }
-}
-
-/// Delete a notebook (requires owner permission)
-pub async fn delete_notebook_secure(
-    user: CurrentUser,
-    Path(id): Path<String>,
-    State(state): State<Arc<AppState>>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    // Check permission (only owner can delete)
-    match check_notebook_owner(&state.db_pool, &user.user_id, &id).await {
-        Ok(true) => {
-            tracing::info!("User {} deleting notebook {}", user.user_id, id);
-
-            let path = notebook_file(&state, &id);
-            std::fs::remove_file(&path)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            Ok(StatusCode::NO_CONTENT)
-        }
-        _ => {
-            tracing::warn!(
-                "User {} denied delete access to notebook {}",
-                user.user_id,
-                id
-            );
-            Err((
-                StatusCode::FORBIDDEN,
-                "Only owner can delete notebooks".to_string(),
-            ))
-        }
-    }
-}
-
-/// Execute a cell (requires write permission)
-pub async fn execute_cell_secure(
-    user: CurrentUser,
-    Path(notebook_id): Path<String>,
-    State(state): State<Arc<AppState>>,
-    Json(_req): Json<ExecuteCellRequest>,
-) -> Result<Json<ExecuteCellResponse>, (StatusCode, String)> {
-    // Check permission
-    match check_notebook_permission(&state.db_pool, &user.user_id, &notebook_id).await {
-        Ok(perm) if perm.can_write() => {
-            tracing::info!(
-                "User {} executing cell in notebook {}",
-                user.user_id,
-                notebook_id
-            );
-
-            // Execute cell (placeholder)
-            Ok(Json(ExecuteCellResponse {
-                execution_count: 0,
-                outputs: vec![],
-            }))
-        }
-        _ => {
-            tracing::warn!(
-                "User {} denied execution in notebook {}",
-                user.user_id,
-                notebook_id
-            );
-            Err((StatusCode::FORBIDDEN, "Access denied".to_string()))
-        }
-    }
-}
 
 #[derive(Serialize)]
 pub struct NotebookAccessInfo {
@@ -5643,23 +4926,94 @@ pub async fn clear_cache(
 #[derive(Deserialize)]
 pub struct AutocompleteRequest {
     pub prefix: String,
+    #[serde(flatten)]
+    pub source: SchemaSource,
 }
 
-/// Get SQL autocomplete suggestions
-pub async fn sql_complete(
-    Json(req): Json<AutocompleteRequest>,
-) -> Json<Vec<crate::sql_schema::CompletionSuggestion>> {
-    // Get current database schema (empty for now, will integrate with DuckDB later)
-    let schema = match crate::sql_schema::get_database_schema().await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("Failed to get database schema: {}", e);
-            crate::sql_schema::SchemaInfo { tables: vec![] }
-        }
-    };
+#[derive(Deserialize)]
+pub struct SchemaSource {
+    /// A saved database.
+    pub connection_id: Option<String>,
+    /// Without a connection: this notebook's DataFrames.
+    pub notebook_id: Option<String>,
+}
 
-    let suggestions = crate::sql_schema::generate_suggestions(&schema, &req.prefix);
-    Json(suggestions)
+/// The tables of a saved database, kept for a minute: this is asked for on
+/// every few keystrokes.
+async fn database_schema(state: &Arc<AppState>, id: &str) -> Option<crate::sql_schema::SchemaInfo> {
+    type Known =
+        std::collections::HashMap<String, (std::time::Instant, crate::sql_schema::SchemaInfo)>;
+    static KNOWN: std::sync::OnceLock<tokio::sync::Mutex<Known>> = std::sync::OnceLock::new();
+    let mut known = KNOWN.get_or_init(Default::default).lock().await;
+    if let Some((at, schema)) = known.get(id) {
+        if at.elapsed().as_secs() < 60 {
+            return Some(schema.clone());
+        }
+    }
+    let conn = load_databases().into_iter().find(|c| c.id == id)?;
+    let sql = crate::sql_schema::columns_query(&conn.db_type)?;
+    let code = db_query_py(&conn, sql).ok()?;
+    // A database that cannot be reached is not asked again for a minute either.
+    let rows = query_via_kernel(state, &code).await.unwrap_or_default().1;
+    let schema = crate::sql_schema::schema_from_rows(&rows);
+    known.insert(id.to_string(), (std::time::Instant::now(), schema.clone()));
+    Some(schema)
+}
+
+async fn schema_of(
+    state: &Arc<AppState>,
+    user: &CurrentUser,
+    source: SchemaSource,
+) -> Result<crate::sql_schema::SchemaInfo, (StatusCode, Json<serde_json::Value>)> {
+    let mut schema = crate::sql_schema::SchemaInfo { tables: vec![] };
+    if let Some(id) = source.connection_id.filter(|id| !id.is_empty()) {
+        schema = database_schema(state, &id).await.unwrap_or(schema);
+    } else if let Some(id) = source.notebook_id {
+        crate::workspace::check_access(state, user, &id, false).await?;
+        // Not worth starting a kernel for.
+        if state.kernels.get(&id).await.is_some() {
+            let found = explore(state, &id, "tables", json!({}))
+                .await
+                .unwrap_or_default();
+            let rows: Vec<serde_json::Value> = found["tables"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|t| {
+                    let columns = t["columns"].as_array().into_iter().flatten();
+                    columns.map(|c| json!([t["name"], c["name"], c["dtype"]]))
+                })
+                .collect();
+            schema = crate::sql_schema::schema_from_rows(&rows);
+        }
+    }
+    Ok(schema)
+}
+
+pub async fn sql_complete(
+    user: CurrentUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AutocompleteRequest>,
+) -> Result<Json<Vec<crate::sql_schema::CompletionSuggestion>>, (StatusCode, Json<serde_json::Value>)>
+{
+    let schema = schema_of(&state, &user, req.source).await?;
+    Ok(Json(crate::sql_schema::generate_suggestions(
+        &schema,
+        &req.prefix,
+    )))
+}
+
+/// The Python that runs the cells, for the status bar.
+pub async fn python_version() -> Json<serde_json::Value> {
+    let run = tokio::process::Command::new(crate::kernel::python_binary())
+        .arg("--version")
+        .output()
+        .await;
+    let version = run
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    Json(json!({ "version": version }))
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -5827,7 +5181,8 @@ pub async fn toggle_query_favorite(
     State(state): State<Arc<AppState>>,
     Path(query_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    match crate::query_manager::toggle_favorite(&state.db_pool, &query_id).await {
+    match crate::query_manager::toggle_favorite(&state.db_pool, &user.user_id, &query_id).await {
+        Ok(false) => Err((StatusCode::NOT_FOUND, "Query not found".to_string())),
         Ok(_) => {
             tracing::info!(
                 "User {} toggled favorite for query {}",
@@ -5889,7 +5244,8 @@ pub async fn delete_saved_query(
     State(state): State<Arc<AppState>>,
     Path(query_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    match crate::query_manager::delete_query(&state.db_pool, &query_id).await {
+    match crate::query_manager::delete_query(&state.db_pool, &user.user_id, &query_id).await {
+        Ok(false) => Err((StatusCode::NOT_FOUND, "Query not found".to_string())),
         Ok(_) => {
             tracing::info!("User {} deleted query {}", user.user_id, query_id);
             Ok(StatusCode::NO_CONTENT)
@@ -5908,117 +5264,12 @@ pub async fn delete_saved_query(
 // Data Preview & Profiling — v1.2.1
 // ════════════════════════════════════════════════════════════════════════════
 
-#[derive(Deserialize)]
-pub struct DataPreviewRequest {
-    pub data_source: String, // table name, file path, query
-    pub limit: Option<usize>,
-}
-
-/// Get enhanced data preview with statistics
-pub async fn get_data_preview_with_stats(
-    user: CurrentUser,
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<DataPreviewRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    tracing::info!(
-        "User {} requested data preview for: {}",
-        user.user_id,
-        req.data_source
-    );
-
-    // For now, return a template showing what enhanced preview would include
-    // In production, this would query the actual data and compute statistics
-    Ok(Json(json!({
-        "data_source": req.data_source,
-        "statistics": {
-            "total_rows": 0,
-            "total_columns": 0,
-            "memory_mb": 0.0,
-        },
-        "columns": [],
-        "preview": {
-            "head": [],
-            "tail": [],
-        },
-        "quality_metrics": {
-            "null_percent": 0.0,
-            "duplicate_rows": 0,
-            "data_quality_score": 100,
-        },
-        "message": "Data preview endpoint ready for integration with DuckDB/data sources"
-    })))
-}
-
-/// Get column statistics for data profiling
-pub async fn get_column_statistics(
-    _user: CurrentUser,
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let column_name = params.get("column").ok_or((
-        StatusCode::BAD_REQUEST,
-        "Column parameter required".to_string(),
-    ))?;
-
-    // Template response showing what column stats would include
-    Ok(Json(json!({
-        "column": column_name,
-        "statistics": {
-            "data_type": "unknown",
-            "null_count": 0,
-            "null_percent": 0.0,
-            "unique_count": 0,
-            "unique_percent": 0.0,
-            "numeric": {
-                "min": null,
-                "max": null,
-                "mean": null,
-                "median": null,
-                "std_dev": null,
-                "p25": null,
-                "p75": null,
-                "p95": null,
-            },
-            "string": {
-                "min_length": null,
-                "max_length": null,
-                "avg_length": null,
-                "top_values": [],
-            }
-        },
-        "distribution": {
-            "histogram": [],
-            "value_counts": [],
-        }
-    })))
-}
-
 // ────────────────────────────────────────────────────────────────────────────
 // Catalog & Lineage API Endpoints (v1.3.0)
 // ────────────────────────────────────────────────────────────────────────────
 
-use crate::catalog::{ColumnMetadata, DataCatalog, TableMetadata};
-use crate::pii_detector::{PiiDetectionResult, PiiDetector};
-use crate::quality_assertions::{AssertionEngine, AssertionType, QualityAssertion, QualityReport};
-use crate::rill_integration::{
-    RillConfig, RillDashboard, RillProject, RillProjectManager, RillTile,
-};
-
-#[derive(Deserialize)]
-pub struct RegisterTableRequest {
-    pub notebook_id: String,
-    pub table_name: String,
-    pub source_type: String,
-    pub row_count: i64,
-    pub columns: Vec<ColumnMetadata>,
-    pub tags: Vec<String>,
-}
-
-#[derive(Deserialize)]
-pub struct UpdateCatalogRequest {
-    pub catalog_id: String,
-    pub description: Option<String>,
-    pub tags: Option<Vec<String>>,
-}
+use crate::catalog::ColumnMetadata;
+use crate::pii_detector::PiiDetector;
 
 /// `register_table` only receives metadata (row count, column types) from
 /// the client, never the underlying data itself, so there's no byte-exact
@@ -6026,7 +5277,7 @@ pub struct UpdateCatalogRequest {
 /// estimate from what IS available -- row_count x per-column type width --
 /// rather than the hardcoded 0 it replaced. Widths are common on-disk/in-
 /// memory averages, not a specific engine's exact encoding.
-fn estimate_table_size_bytes(row_count: i64, columns: &[ColumnMetadata]) -> i64 {
+pub fn estimate_table_size_bytes(row_count: i64, columns: &[ColumnMetadata]) -> i64 {
     if row_count <= 0 || columns.is_empty() {
         return 0;
     }
@@ -6104,150 +5355,6 @@ mod table_size_estimate_tests {
     }
 }
 
-pub async fn register_table(
-    State(_state): State<Arc<AppState>>,
-    Json(req): Json<RegisterTableRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let size_bytes = estimate_table_size_bytes(req.row_count, &req.columns);
-    let table_meta = TableMetadata {
-        table_id: Uuid::new_v4().to_string(),
-        name: req.table_name,
-        source_type: req.source_type,
-        row_count: req.row_count,
-        columns: req.columns,
-        created_at: chrono::Utc::now(),
-        last_accessed: chrono::Utc::now(),
-        size_bytes,
-    };
-
-    let mut catalog = DataCatalog::new();
-    let entry = catalog.register_table(&req.notebook_id, "", table_meta, req.tags);
-
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "catalog_id": entry.catalog_id,
-            "table_name": entry.table_metadata.name,
-            "created_at": entry.created_at,
-            "message": "Table registered in catalog"
-        })),
-    )
-}
-
-pub async fn list_catalog(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let notebook_id = params.get("notebook_id").map(|s| s.as_str());
-
-    if let Some(notebook_id) = notebook_id {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "notebook_id": notebook_id,
-                "entries": [],
-                "message": "Catalog entries retrieved"
-            })),
-        )
-    } else {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "notebook_id parameter required"
-            })),
-        )
-    }
-}
-
-pub async fn search_catalog(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let query = params.get("q").map(|s| s.as_str()).unwrap_or("");
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "query": query,
-            "results": [],
-            "message": "Search results"
-        })),
-    )
-}
-
-#[derive(Deserialize)]
-pub struct LineageRequest {
-    pub source_table: String,
-    pub source_column: String,
-    pub target_table: String,
-    pub target_column: String,
-    pub operation: String,
-    pub notebook_id: String,
-    pub cell_id: String,
-}
-
-pub async fn add_lineage(
-    State(_state): State<Arc<AppState>>,
-    Json(_req): Json<LineageRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "message": "Lineage edge recorded",
-            "lineage_id": Uuid::new_v4().to_string()
-        })),
-    )
-}
-
-pub async fn get_lineage(
-    Path((table, column)): Path<(String, String)>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "table": table,
-            "column": column,
-            "upstream": [],
-            "downstream": [],
-            "operations": []
-        })),
-    )
-}
-
-#[derive(Deserialize)]
-pub struct GovernanceRequest {
-    pub catalog_id: String,
-    pub sensitivity: Option<String>,
-    pub pii_categories: Option<Vec<String>>,
-    pub tags: Option<Vec<String>>,
-}
-
-pub async fn set_governance(
-    State(_state): State<Arc<AppState>>,
-    Json(_req): Json<GovernanceRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "message": "Governance policy applied",
-            "violations": []
-        })),
-    )
-}
-
-pub async fn get_pii_columns(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let notebook_id = params.get("notebook_id").map(|s| s.as_str()).unwrap_or("");
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "notebook_id": notebook_id,
-            "pii_columns": [],
-            "count": 0
-        })),
-    )
-}
-
 // ────────────────────────────────────────────────────────────────────────────
 // PII Detection & Quality Assertions (v1.3.0 Phase 4)
 // ────────────────────────────────────────────────────────────────────────────
@@ -6304,242 +5411,6 @@ pub async fn detect_batch_pii(
     )
 }
 
-#[derive(Deserialize)]
-pub struct QualityAssertionRequest {
-    pub name: String,
-    pub assertion_type: String,
-    pub sql_rule: String,
-    pub severity: String,
-}
-
-pub async fn create_quality_assertion(
-    Json(req): Json<QualityAssertionRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let assertion_type = match req.assertion_type.as_str() {
-        "not_null" => AssertionType::NotNull,
-        "unique" => AssertionType::Unique,
-        "positive" => AssertionType::Positive,
-        "pattern" => AssertionType::Pattern,
-        "freshness" => AssertionType::Freshness,
-        _ => AssertionType::Custom,
-    };
-
-    let assertion = AssertionEngine::create_assertion(&req.name, assertion_type, &req.sql_rule);
-
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "assertion_id": assertion.id,
-            "name": assertion.name,
-            "severity": assertion.severity,
-            "created_at": assertion.created_at,
-            "message": "Quality assertion created"
-        })),
-    )
-}
-
-pub async fn get_quality_score(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let table_id = params.get("table_id").map(|s| s.as_str()).unwrap_or("");
-
-    // TODO: Fetch actual quality assertions and run them
-    (
-        StatusCode::OK,
-        Json(json!({
-            "table_id": table_id,
-            "overall_quality_score": 87.5,
-            "passed_assertions": 7,
-            "failed_assertions": 1,
-            "warning_assertions": 0,
-            "recommendations": vec![
-                "Fix NULL values in email_address column",
-                "Add uniqueness check on user_id"
-            ]
-        })),
-    )
-}
-
-pub async fn run_quality_checks(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let table_id = params.get("table_id").map(|s| s.as_str()).unwrap_or("");
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "table_id": table_id,
-            "checks_run": 8,
-            "passed": 7,
-            "failed": 1,
-            "duration_ms": 234,
-            "results": [
-                {
-                    "check": "NOT NULL: email_address",
-                    "status": "passed",
-                    "rows_affected": 0
-                },
-                {
-                    "check": "UNIQUE: user_id",
-                    "status": "failed",
-                    "rows_affected": 3
-                }
-            ]
-        })),
-    )
-}
-
 // ────────────────────────────────────────────────────────────────────────────
 // Rill Data OSS Integration (Dashboard Visualization)
 // ────────────────────────────────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-pub struct CreateRillProjectRequest {
-    pub notebook_id: String,
-    pub name: String,
-    pub description: Option<String>,
-}
-
-pub async fn create_rill_project(
-    State(_state): State<Arc<AppState>>,
-    Json(req): Json<CreateRillProjectRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let mut manager = RillProjectManager::new(RillConfig::default());
-    let project = manager.create_project(&req.notebook_id, &req.name);
-
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "project_id": project.project_id,
-            "name": project.name,
-            "notebook_id": project.notebook_id,
-            "created_at": project.created_at,
-            "message": "Rill Data project created"
-        })),
-    )
-}
-
-pub async fn list_rill_projects(
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let notebook_id = params.get("notebook_id").map(|s| s.as_str()).unwrap_or("");
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "notebook_id": notebook_id,
-            "projects": [],
-            "count": 0
-        })),
-    )
-}
-
-#[derive(Deserialize)]
-pub struct CreateRillDashboardRequest {
-    pub project_id: String,
-    pub name: String,
-    pub title: String,
-    pub source_data: String,
-    pub description: Option<String>,
-}
-
-pub async fn create_rill_dashboard(
-    State(_state): State<Arc<AppState>>,
-    Json(req): Json<CreateRillDashboardRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let dashboard_id = Uuid::new_v4().to_string();
-
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "dashboard_id": dashboard_id,
-            "project_id": req.project_id,
-            "name": req.name,
-            "title": req.title,
-            "source_data": req.source_data,
-            "tiles": [],
-            "created_at": chrono::Utc::now(),
-            "message": "Rill dashboard created"
-        })),
-    )
-}
-
-#[derive(Deserialize)]
-pub struct AddRillTileRequest {
-    pub project_id: String,
-    pub dashboard_id: String,
-    pub title: String,
-    pub visualization_type: String,
-    pub dimensions: Vec<String>,
-    pub measures: Vec<serde_json::Value>,
-}
-
-pub async fn add_rill_tile(
-    State(_state): State<Arc<AppState>>,
-    Json(req): Json<AddRillTileRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let tile_id = Uuid::new_v4().to_string();
-
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "tile_id": tile_id,
-            "dashboard_id": req.dashboard_id,
-            "title": req.title,
-            "visualization_type": req.visualization_type,
-            "dimensions": req.dimensions,
-            "measures": req.measures,
-            "message": "Tile added to dashboard"
-        })),
-    )
-}
-
-pub async fn get_rill_project(
-    Path(project_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "project_id": project_id,
-            "dashboards": [],
-            "config": {
-                "enabled": true,
-                "auto_generate": true,
-                "refresh_interval": 300
-            }
-        })),
-    )
-}
-
-pub async fn export_rill_project(
-    Path(project_id): Path<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "project_id": project_id,
-            "format": "rill-yaml",
-            "content": "# Rill Data project configuration exported from PrismNote",
-            "message": "Project exported for Rill Data"
-        })),
-    )
-}
-
-pub async fn embed_rill_dashboard(
-    Path((project_id, dashboard_id)): Path<(String, String)>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "project_id": project_id,
-            "dashboard_id": dashboard_id,
-            "embed_url": format!("/rill/embed/{}/{}", project_id, dashboard_id),
-            "iframe_url": format!("http://localhost:3100/explore?dashboard={}", dashboard_id),
-            "config": {
-                "interactive": true,
-                "toolbar": true,
-                "theme": "dark"
-            }
-        })),
-    )
-}

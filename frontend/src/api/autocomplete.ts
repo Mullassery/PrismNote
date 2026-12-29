@@ -4,6 +4,7 @@
 // Throttled + cached to avoid hammering servers.
 
 import { ollamaEndpoint } from './ai'
+import { getNotebookState } from '../hooks/useNotebookRedux'
 import type { Monaco } from '@monaco-editor/react'
 import type { editor as MonacoEditorNS, Position, languages } from 'monaco-editor'
 
@@ -21,7 +22,6 @@ let registeredSql = false
 let registeredOllama = false
 let cachedModel: { name: string | null; at: number } = { name: null, at: 0 }
 let lastCall = 0
-let lastSqlCall = 0
 
 async function ollamaModel(): Promise<string | null> {
   // cache the model name for 30s to avoid a /tags round-trip per keystroke
@@ -36,40 +36,41 @@ async function ollamaModel(): Promise<string | null> {
   return cachedModel.name
 }
 
+/** Which cell each editor shows. The completion providers are shared by all
+ * editors, and need to know which database a cell queries. */
+const cellOfModel = new WeakMap<object, string>()
+export const linkModelToCell = (model: MonacoEditorNS.ITextModel, cellId: string) => {
+  cellOfModel.set(model, cellId)
+}
+
 export function registerSqlCompletions(monaco: Monaco) {
   if (registeredSql) return
   registeredSql = true
 
-  // Register SQL completion provider for SQL language
-  const sqlProvider: languages.CompletionItemProvider = {
+  const provider: languages.CompletionItemProvider = {
     triggerCharacters: [' ', '.', '('],
     async provideCompletionItems(model, position) {
-      // throttle: at most one request every 300ms
-      const now = Date.now()
-      if (now - lastSqlCall < 300) return { suggestions: [] }
-      lastSqlCall = now
-
-      // Get the word/prefix being typed
-      const word = model.getWordUntilPosition(position)
       const prefix = model.getValueInRange({
-        startLineNumber: Math.max(1, position.lineNumber - 1),
+        startLineNumber: 1,
         startColumn: 1,
         endLineNumber: position.lineNumber,
         endColumn: position.column,
       })
-
-      if (!prefix.trim() && !word.word) return { suggestions: [] }
+      if (!prefix.trim()) return { suggestions: [] }
+      const { currentNotebook } = getNotebookState()
+      const cellId = cellOfModel.get(model)
+      const cell = currentNotebook?.cells.find((c) => c.id === cellId)
 
       try {
         const res = await fetch('/api/sql/complete', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prefix: word.word || prefix }),
+          body: JSON.stringify({ prefix, connection_id: cell?.sqlConnection, notebook_id: currentNotebook?.id }),
         })
-
         if (!res.ok) return { suggestions: [] }
         const suggestions: SqlCompletionSuggestion[] = await res.json()
-
+        const word = model.getWordUntilPosition(position)
+        const range = new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, position.column)
         return {
           suggestions: suggestions.map((s) => ({
             label: s.label,
@@ -78,12 +79,7 @@ export function registerSqlCompletions(monaco: Monaco) {
             documentation: s.documentation,
             insertText: s.label,
             sortText: s.sort_text || s.label,
-            range: new monaco.Range(
-              position.lineNumber,
-              word.startColumn,
-              position.lineNumber,
-              position.column,
-            ),
+            range,
           })),
         }
       } catch {
@@ -91,55 +87,7 @@ export function registerSqlCompletions(monaco: Monaco) {
       }
     },
   }
-  monaco.languages.registerCompletionItemProvider('sql', sqlProvider)
-
-  // Also register for Python SQL magic cells (%sql, --sql, etc)
-  const pythonSqlProvider: languages.CompletionItemProvider = {
-    triggerCharacters: [' ', '.', '('],
-    async provideCompletionItems(model, position) {
-      const line = model.getLineContent(position.lineNumber)
-
-      // Only provide SQL suggestions if line starts with SQL magic
-      if (!line.trim().startsWith('%sql') && !line.trim().startsWith('--sql')) {
-        return { suggestions: [] }
-      }
-
-      // Get prefix
-      const word = model.getWordUntilPosition(position)
-      if (!word.word) return { suggestions: [] }
-
-      try {
-        const res = await fetch('/api/sql/complete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prefix: word.word }),
-        })
-
-        if (!res.ok) return { suggestions: [] }
-        const suggestions: SqlCompletionSuggestion[] = await res.json()
-
-        return {
-          suggestions: suggestions.map((s) => ({
-            label: s.label,
-            kind: mapCompletionKind(s.kind, monaco),
-            detail: s.detail,
-            documentation: s.documentation,
-            insertText: s.label,
-            sortText: s.sort_text || s.label,
-            range: new monaco.Range(
-              position.lineNumber,
-              word.startColumn,
-              position.lineNumber,
-              position.column,
-            ),
-          })),
-        }
-      } catch {
-        return { suggestions: [] }
-      }
-    },
-  }
-  monaco.languages.registerCompletionItemProvider('python', pythonSqlProvider)
+  monaco.languages.registerCompletionItemProvider('sql', provider)
 }
 
 function mapCompletionKind(kind: string, monaco: Monaco): languages.CompletionItemKind {

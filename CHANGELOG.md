@@ -13,6 +13,69 @@ accuracy in this pass).
 
 ## [Unreleased]
 
+### Security
+- **Opening a notebook no longer lets it act as PrismNote.** HTML in saved
+  outputs and Markdown cells could run scripts in the app's page, and through it
+  run code on the computer. HTML with scripts or styles, such as charts, now runs
+  in a sandboxed frame; other HTML and Markdown are cleaned first.
+- The server refuses requests from every other origin, including pages of other
+  programs on this computer. Before, any `localhost` port was trusted.
+- Responses carry a Content Security Policy, so inline scripts cannot run in the
+  app's page.
+
+## [1.13.0] - 2026-12-28
+
+### Added
+- **Accounts.** `PRISMNOTE_REQUIRE_LOGIN=1` makes people sign in, with a password
+  or Google (`GOOGLE_CLIENT_ID`). The first account is the administrator, who
+  adds others in Settings. Without it nothing changes: no sign-in.
+- **Cells in other languages run.** JavaScript, TypeScript, R, Julia, Go, Rust,
+  C++, Scala, Zig, Mojo and CUDA use the tools installed on the computer. They
+  used to run as Python.
+- **SQL from a question**, using the tables of the chosen connection, and web
+  search in the AI tab with a Tavily key.
+- **Plan and Act modes** in the AI tab; actions change the open notebook after
+  you agree to each one.
+- Newer Claude models to choose from. For those that may decline a request,
+  Claude's own fallback to another model is on.
+- Auto-save, off by default.
+- `PRISMNOTE_CELL_TIMEOUT`, `PRISMNOTE_DBT_PROJECT`, `AIRFLOW_URL` and `RILL_URL`.
+
+### Changed
+- **Cells have no time limit** by default. They used to stop after 60 seconds.
+- The code editor is part of the app instead of being loaded from a CDN, so
+  PrismNote works offline.
+- The query timeout in Settings is gone; it did nothing.
+- Kubernetes and Docker Compose routes answer that hosting is not supported.
+- The `ai` and `openai` extras are gone; nothing used those packages.
+
+### Fixed
+- **Results that were made up are now real or an honest error:** quality scores,
+  data previews, column statistics, catalog scans, lineage, warehouse table
+  lists, dbt and Airflow runs, Rill exports, and the Python modules
+  `cli_workflow` and `server_workflow`.
+- **The kernel** restarts by itself after a crash, Stop works everywhere, and
+  output of programs started from a cell is shown.
+- **Search** opens what you pick. The assistant works on the selected cell. The
+  relationship map finds relationships in SQLite.
+- **The extras** `sql`, `postgres`, `mysql`, `duckdb`, `cloud` and `spark` can be
+  installed; they named versions that do not exist or do not work together.
+- AI errors say what went wrong.
+
+### Security
+- Sign-in checks passwords. Notebooks, and everything about them, are open only
+  to their owner, people they are shared with and administrators.
+- Requests that reach the server under another host name are refused, which
+  stops other websites from using a running PrismNote.
+- Database passwords are not sent to the browser or written into notebooks.
+- GitHub sync refuses unsafe repository addresses.
+- **Dependencies with known vulnerabilities are updated:** 15 reports in the Rust
+  packages and 18 in the npm ones, plus Python version limits that forced
+  vulnerable releases of Starlette and PyArrow. The code editor's own outdated
+  copy of an HTML sanitizer is replaced too.
+- The Docker sandbox's time limit holds when Docker is slow. The code could start
+  after the limit had passed and then run on.
+
 ## [1.12.8] - 2026-12-27
 
 ### Fixed

@@ -153,3 +153,22 @@ CREATE INDEX IF NOT EXISTS idx_saved_queries_user_id ON saved_queries(user_id);
 CREATE INDEX IF NOT EXISTS idx_saved_queries_is_favorite ON saved_queries(is_favorite);
 CREATE INDEX IF NOT EXISTS idx_saved_queries_created_at ON saved_queries(created_at);
 CREATE INDEX IF NOT EXISTS idx_saved_queries_last_used ON saved_queries(last_used);
+
+-- The person at this computer, who needs no sign-in, and whoever fails to
+-- sign in. Neither has a password, so neither can be signed in to.
+INSERT OR IGNORE INTO users (user_id, email, password_hash, display_name, role)
+    VALUES ('local', 'local', '', 'You', 'Admin');
+INSERT OR IGNORE INTO users (user_id, email, password_hash, display_name, role, is_active)
+    VALUES ('unknown', 'unknown', '', 'Unknown', 'Guest', 0);
+
+-- Small JSON records: comments, catalog tables, lineage, quality checks, Rill
+-- projects, display settings. `scope` is the notebook one belongs to, if any.
+CREATE TABLE IF NOT EXISTS records (
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT '',
+    value TEXT NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_records_scope ON records(scope);

@@ -19,6 +19,12 @@ pub type QueryOutcome = (Vec<String>, Vec<Row>, usize);
 /// runaway query issued from a notebook cell can't hang the server forever.
 const DEFAULT_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// sqlx asks for built-up SQL to be marked as reviewed. This is the statement
+/// the person wrote in their own cell, so running it as written is the point.
+fn user_sql(query: &str) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(query.to_owned())
+}
+
 fn is_write_like(query: &str) -> bool {
     let trimmed = query.trim_start().to_uppercase();
     trimmed.starts_with("INSERT")
@@ -65,14 +71,14 @@ pub mod sqlite_backend {
 
         let result = tokio::time::timeout(super::DEFAULT_QUERY_TIMEOUT, async {
             if super::is_write_like(query) {
-                let res = sqlx::query(query).execute(&pool).await?;
+                let res = sqlx::query(super::user_sql(query)).execute(&pool).await?;
                 Ok::<QueryOutcome, anyhow::Error>((
                     vec!["rows_affected".to_string()],
                     vec![vec![json!(res.rows_affected())]],
                     1,
                 ))
             } else {
-                let rows = sqlx::query(query).fetch_all(&pool).await?;
+                let rows = sqlx::query(super::user_sql(query)).fetch_all(&pool).await?;
                 Ok(rows_to_outcome(rows))
             }
         })
@@ -295,14 +301,14 @@ pub mod postgres_backend {
 
         let result = tokio::time::timeout(super::DEFAULT_QUERY_TIMEOUT, async {
             if super::is_write_like(query) {
-                let res = sqlx::query(query).execute(&pool).await?;
+                let res = sqlx::query(super::user_sql(query)).execute(&pool).await?;
                 Ok::<QueryOutcome, anyhow::Error>((
                     vec!["rows_affected".to_string()],
                     vec![vec![json!(res.rows_affected())]],
                     1,
                 ))
             } else {
-                let rows = sqlx::query(query).fetch_all(&pool).await?;
+                let rows = sqlx::query(super::user_sql(query)).fetch_all(&pool).await?;
                 Ok(rows_to_outcome(rows))
             }
         })
@@ -464,14 +470,14 @@ pub mod mysql_backend {
 
         let result = tokio::time::timeout(super::DEFAULT_QUERY_TIMEOUT, async {
             if super::is_write_like(query) {
-                let res = sqlx::query(query).execute(&pool).await?;
+                let res = sqlx::query(super::user_sql(query)).execute(&pool).await?;
                 Ok::<QueryOutcome, anyhow::Error>((
                     vec!["rows_affected".to_string()],
                     vec![vec![json!(res.rows_affected())]],
                     1,
                 ))
             } else {
-                let rows = sqlx::query(query).fetch_all(&pool).await?;
+                let rows = sqlx::query(super::user_sql(query)).fetch_all(&pool).await?;
                 Ok(rows_to_outcome(rows))
             }
         })

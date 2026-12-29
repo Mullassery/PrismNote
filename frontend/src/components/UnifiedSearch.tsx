@@ -1,15 +1,26 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef } from 'react'
+import axios from 'axios'
 import { Search, X, FileText, Database, Variable, History, MessageSquare, Link as LinkIcon } from 'lucide-react'
+import { useAIContext } from '../hooks/useAIContext'
+import { apiErrorMessage } from '../lib/errors'
 
-interface SearchResult {
+export interface SearchResult {
   id: string
   title: string
-  category: 'notebook' | 'file' | 'table' | 'variable' | 'history' | 'comment' | 'chat' | 'connection'
+  category: 'notebook' | 'file' | 'table' | 'variable' | 'history' | 'comment' | 'connection'
   content: string
   context?: string
   path?: string
   timestamp?: string
   score: number
+  /** Where the item is. */
+  target: {
+    notebook_id?: string | null
+    cell_id?: string | null
+    catalog_id?: string
+    connection_id?: string
+    path?: string
+  }
 }
 
 interface SearchFilters {
@@ -19,15 +30,20 @@ interface SearchFilters {
   variable?: boolean
   history?: boolean
   comment?: boolean
-  chat?: boolean
   connection?: boolean
 }
 
-export default function UnifiedSearch({ onClose }: { onClose: () => void }) {
+interface UnifiedSearchProps {
+  onClose: () => void
+  onSelect: (result: SearchResult) => void
+}
+
+export default function UnifiedSearch({ onClose, onSelect }: UnifiedSearchProps) {
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<SearchResult[]>([])
   const [selectedIndex, setSelectedIndex] = useState(0)
   const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const [filters, setFilters] = useState<SearchFilters>({
     notebook: true,
     file: true,
@@ -35,7 +51,6 @@ export default function UnifiedSearch({ onClose }: { onClose: () => void }) {
     variable: true,
     history: true,
     comment: true,
-    chat: true,
     connection: true,
   })
   const inputRef = useRef<HTMLInputElement>(null)
@@ -52,45 +67,37 @@ export default function UnifiedSearch({ onClose }: { onClose: () => void }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  // Fetch search results
-  const performSearch = useCallback(async (searchQuery: string) => {
-    if (!searchQuery.trim()) {
-      setResults([])
-      return
-    }
-
-    setLoading(true)
-    try {
-      const response = await fetch('/api/search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query: searchQuery,
-          filters: Object.entries(filters)
-            .filter(([, enabled]) => enabled)
-            .map(([category]) => category),
-        }),
-      })
-
-      if (response.ok) {
-        const data = await response.json()
-        setResults(data.results || [])
-        setSelectedIndex(0)
-      }
-    } catch (error) {
-      console.error('Search failed:', error)
-    } finally {
-      setLoading(false)
-    }
-  }, [filters])
-
-  // Debounce search
+  // Search a moment after the last keystroke, dropping answers that come late.
   useEffect(() => {
-    const timer = setTimeout(() => {
-      performSearch(query)
-    }, 100)
-    return () => clearTimeout(timer)
-  }, [query, performSearch])
+    const wanted = Object.entries(filters).filter(([, on]) => on).map(([category]) => category)
+    let current = true
+    const timer = setTimeout(async () => {
+      let found: SearchResult[] = []
+      let failure: string | null = null
+      if (query.trim() && wanted.length) {
+        setLoading(true)
+        try {
+          const res = await axios.post<{ results: SearchResult[] }>('/api/search', {
+            query,
+            filters: wanted,
+            folder: useAIContext.getState().folder,
+          })
+          found = res.data.results
+        } catch (e) {
+          failure = apiErrorMessage(e, 'Search failed')
+        }
+      }
+      if (!current) return
+      setResults(found)
+      setError(failure)
+      setSelectedIndex(0)
+      setLoading(false)
+    }, 150)
+    return () => {
+      current = false
+      clearTimeout(timer)
+    }
+  }, [query, filters])
 
   // Handle keyboard navigation
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -106,12 +113,9 @@ export default function UnifiedSearch({ onClose }: { onClose: () => void }) {
     }
   }
 
-  // Handle result selection
   const handleSelectResult = (result: SearchResult) => {
-    // This would navigate to the result or perform an action
-    console.log('Selected result:', result)
     onClose()
-    // TODO: Implement navigation based on result type
+    onSelect(result)
   }
 
   const getCategoryIcon = (category: string) => {
@@ -127,8 +131,6 @@ export default function UnifiedSearch({ onClose }: { onClose: () => void }) {
       case 'history':
         return <History className="w-4 h-4" />
       case 'comment':
-        return <MessageSquare className="w-4 h-4" />
-      case 'chat':
         return <MessageSquare className="w-4 h-4" />
       case 'connection':
         return <LinkIcon className="w-4 h-4" />
@@ -151,8 +153,6 @@ export default function UnifiedSearch({ onClose }: { onClose: () => void }) {
         return 'History'
       case 'comment':
         return 'Comment'
-      case 'chat':
-        return 'Chat'
       case 'connection':
         return 'Connection'
       default:
@@ -215,7 +215,6 @@ export default function UnifiedSearch({ onClose }: { onClose: () => void }) {
                 'variable',
                 'history',
                 'comment',
-                'chat',
                 'connection',
               ] as Array<keyof SearchFilters>
             ).map((category) => (
@@ -244,7 +243,9 @@ export default function UnifiedSearch({ onClose }: { onClose: () => void }) {
               </div>
             )}
 
-            {!loading && results.length === 0 && query && (
+            {!loading && error && <div className="p-8 text-center text-rose-500">{error}</div>}
+
+            {!loading && !error && results.length === 0 && query && (
               <div className="p-8 text-center text-gray-500 dark:text-gray-400">
                 <p>No results found for "{query}"</p>
                 <p className="text-sm mt-2">Try different keywords or check your filters</p>

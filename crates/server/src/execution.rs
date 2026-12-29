@@ -99,9 +99,9 @@ impl ExecutionRecord {
 pub async fn record_execution(pool: &SqlitePool, record: &ExecutionRecord) -> anyhow::Result<()> {
     let query = "INSERT INTO execution_history
                  (execution_id, notebook_id, cell_id, user_id, execution_status,
-                  start_time, end_time, duration_ms, rows_affected, memory_mb,
+                  start_time, end_time, duration_ms, execution_count, rows_affected, memory_mb,
                   error_message, code_preview)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     sqlx::query(query)
         .bind(&record.execution_id)
@@ -112,6 +112,7 @@ pub async fn record_execution(pool: &SqlitePool, record: &ExecutionRecord) -> an
         .bind(&record.start_time)
         .bind(&record.end_time)
         .bind(record.duration_ms)
+        .bind(record.execution_count)
         .bind(record.rows_affected)
         .bind(record.memory_mb)
         .bind(&record.error_message)
@@ -253,8 +254,8 @@ pub async fn get_notebook_stats(
         avg_duration_ms: row.3.unwrap_or(0.0) as i64,
         max_duration_ms: row.4,
         min_duration_ms: row.5,
-        avg_memory_mb: row.6.unwrap_or(0.0),
-        peak_memory_mb: row.7.unwrap_or(0.0),
+        avg_memory_mb: row.6,
+        peak_memory_mb: row.7,
     })
 }
 
@@ -266,8 +267,8 @@ pub struct ExecutionStats {
     pub avg_duration_ms: i64,
     pub max_duration_ms: Option<i64>,
     pub min_duration_ms: Option<i64>,
-    pub avg_memory_mb: f64,
-    pub peak_memory_mb: f64,
+    pub avg_memory_mb: Option<f64>,
+    pub peak_memory_mb: Option<f64>,
 }
 
 #[cfg(test)]

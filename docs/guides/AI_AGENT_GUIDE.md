@@ -1,5 +1,8 @@
 # PrismNote AI Agent Integration Guide
 
+> **Out of date.** Written for 1.6. For what works today see [Getting started](./GETTING_STARTED.md),
+> [Settings](../reference/SETTINGS_REFERENCE.md) and the [API](../reference/API_REFERENCE.md).
+
 This document is designed to be accessible to AI agents, tools, and LLMs that want to help users with PrismNote.
 
 ## Quick Facts (AI-Readable)

@@ -116,6 +116,12 @@ export function buildSchemaQuery(dbType: DbType, schemaName?: string): string {
   }
 }
 
+/** SQLite wants the schema before the pragma's name: `main.table_info("t")`. */
+function sqlitePragma(pragma: string, tableName: string, schemaName?: string): string {
+  const name = (text: string) => `"${text.replace(/"/g, '""')}"`
+  return `PRAGMA ${schemaName ? `${name(schemaName)}.` : ''}${pragma}(${name(tableName)})`
+}
+
 /**
  * Build a SQL query to get column details for a specific table
  * Returns: name, data_type, is_nullable, column_default, character_maximum_length, numeric_precision, numeric_scale
@@ -125,8 +131,6 @@ export function buildColumnsQuery(
   tableName: string,
   schemaName?: string
 ): string {
-  const table = schemaName ? `${escapeSql(schemaName)}.${escapeSql(tableName)}` : escapeSql(tableName)
-
   switch (dbType) {
     case 'postgresql':
     case 'snowflake':
@@ -163,7 +167,7 @@ export function buildColumnsQuery(
 
     case 'sqlite':
       // SQLite uses PRAGMA table_info() instead of INFORMATION_SCHEMA
-      return `PRAGMA table_info(${table})`
+      return sqlitePragma('table_info', tableName, schemaName)
 
     case 'duckdb':
       return `
@@ -210,8 +214,6 @@ export function buildConstraintsQuery(
   tableName: string,
   schemaName?: string
 ): string {
-  const table = schemaName ? `${escapeSql(schemaName)}.${escapeSql(tableName)}` : escapeSql(tableName)
-
   switch (dbType) {
     case 'postgresql':
       return `
@@ -256,7 +258,7 @@ export function buildConstraintsQuery(
     case 'sqlite':
       // SQLite: PRAGMA foreign_key_list gives FKs; no PK query
       // PK info is in PRAGMA table_info with pk > 0
-      return `PRAGMA foreign_key_list(${table})`
+      return sqlitePragma('foreign_key_list', tableName, schemaName)
 
     case 'duckdb':
       return `

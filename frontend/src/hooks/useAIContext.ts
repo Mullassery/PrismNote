@@ -12,17 +12,20 @@ interface DatasetCtx {
 interface AIContextState {
   dataset: DatasetCtx | null
   workspace: string | null
+  /** Full path of the open folder. */
+  folder: string | null
   files: string[]
   setDataset: (d: DatasetCtx | null) => void
-  setWorkspace: (name: string | null, files: string[]) => void
+  setWorkspace: (name: string | null, files: string[], folder: string | null) => void
 }
 
 export const useAIContext = create<AIContextState>((set) => ({
   dataset: null,
   workspace: null,
+  folder: null,
   files: [],
   setDataset: (dataset) => set({ dataset }),
-  setWorkspace: (workspace, files) => set({ workspace, files }),
+  setWorkspace: (workspace, files, folder) => set({ workspace, files, folder }),
 }))
 
 /** Strip secrets from code/strings to prevent credential leakage to AI model.
@@ -30,8 +33,10 @@ export const useAIContext = create<AIContextState>((set) => ({
  * avoid pasting real secrets into notebooks. */
 export function sanitizeForAI(text: string): string {
   return text
-    // Hide API keys: "key=...", "KEY: ...", "XXXXXXXXXXXXXXXX" patterns
-    .replace(/(['"]?(?:api[_-]?)?key['"]?\s*[:=]\s*)([a-zA-Z0-9_\-.]+|'[^']*'|"[^"]*")/gi, '$1[REDACTED]')
+    // API keys: api_key=…, secret_key: …
+    .replace(/(['"]?\w*(?:api|access|secret|private|auth)[_-]?key['"]?\s*[:=]\s*)('[^']*'|"[^"]*"|[a-zA-Z0-9_\-.]+)/gi, '$1[REDACTED]')
+    // A plain `key` only with a long text without spaces, as `key=len` is code
+    .replace(/(['"]?key['"]?\s*[:=]\s*)('[^'\s]{16,}'|"[^"\s]{16,}")/gi, '$1[REDACTED]')
     // Hide common credential patterns: passwords, tokens, secrets
     .replace(/(['"]?(?:password|passwd|pwd|token|secret|api[_-]?secret)['"]?\s*[:=]\s*)([^\s,;}\]]+|'[^']*'|"[^"]*")/gi, '$1[REDACTED]')
     // Hide OAuth/Bearer tokens: "Bearer XXXXX"
@@ -46,10 +51,8 @@ export function sanitizeForAI(text: string): string {
 export function buildEnvironmentContext(): string {
   const { dataset, workspace, files } = useAIContext.getState()
   const parts: string[] = []
-  // PrismNote is a local, single-user application — there is no login/account.
   // AI has access to all data visible in the notebook and data explorer,
   // but Settings/Security tabs are off-limits (never sent to AI).
-  parts.push('Session: local workspace (no account / login).')
   if (workspace) {
     const list = files.slice(0, 40).join(', ')
     parts.push(`Workspace folder: ${workspace}${list ? `\nFiles: ${list}${files.length > 40 ? ', …' : ''}` : ''}`)
@@ -58,5 +61,5 @@ export function buildEnvironmentContext(): string {
     const shape = dataset.shape ? ` (${dataset.shape[0]}×${dataset.shape[1]})` : ''
     parts.push(`Open dataset in Data Explorer: ${dataset.title}${shape}\nColumns: ${dataset.columns.slice(0, 60).join(', ')}`)
   }
-  return parts.join('\n\n')
+  return parts.join('\n\n') || '(no folder or dataset open)'
 }

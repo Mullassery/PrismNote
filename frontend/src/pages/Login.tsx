@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
-import { LogIn, Lock, Mail, Globe } from 'lucide-react'
+import { LogIn, Lock, Mail } from 'lucide-react'
+import type { AuthStatus } from '../hooks/useAuth'
 
 /** Response passed to the Google Identity Services `callback` — see
  * https://developers.google.com/identity/gsi/web/reference/js-reference#CredentialResponse */
@@ -19,12 +20,7 @@ interface GoogleIdConfiguration {
 /** Options accepted by `google.accounts.id.renderButton()` — see
  * https://developers.google.com/identity/gsi/web/reference/js-reference#GsiButtonConfiguration */
 interface GoogleButtonOptions {
-  // Typed as a plain string, not the documented 'outline'|'filled_blue'|
-  // 'filled_black' union: this file actually passes theme: 'dark' below,
-  // which isn't one of Google's documented values (found while typing —
-  // not fixed, since swapping it changes the rendered button's look; left
-  // as-is and noted in ROADMAP_HONEST.md).
-  theme?: string
+  theme?: 'outline' | 'filled_blue' | 'filled_black'
   size?: 'large' | 'medium' | 'small'
   width?: string | number
   type?: 'standard' | 'icon'
@@ -46,124 +42,62 @@ declare global {
   }
 }
 
-export default function Login() {
+/** Shown when the server needs people to sign in. The session itself is a
+ * cookie the server sets, so nothing is stored here. */
+export default function Login({ status }: { status: AuthStatus }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [isRegister, setIsRegister] = useState(false)
+  // Only the very first account can be made here, so start with that.
+  const [isRegister, setIsRegister] = useState(status.can_register)
   const [displayName, setDisplayName] = useState('')
+  const googleButton = useRef<HTMLDivElement>(null)
 
-  const onLoginSuccess = () => {
-    window.location.href = '/'
-  }
-
-  const handleGoogleResponse = async (response: GoogleCredentialResponse) => {
-    try {
-      setError(null)
-      setIsLoading(true)
-
-      // Send Google token to backend for verification and user creation
-      const res = await fetch('/api/auth/google', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          credential: response.credential,
-        }),
-      })
-
-      if (!res.ok) {
-        const data = await res.json()
-        throw new Error(data.message || 'Google authentication failed')
-      }
-
-      const data = await res.json()
-
-      // Store tokens and user data
-      localStorage.setItem('access_token', data.access_token)
-      if (data.refresh_token) {
-        localStorage.setItem('refresh_token', data.refresh_token)
-      }
-      localStorage.setItem('user', JSON.stringify(data.user))
-
-      onLoginSuccess()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google sign-in failed')
-    } finally {
-      setIsLoading(false)
-    }
-  }
-
-  // The script-load effect below runs once (mount only) and must still call
-  // whatever the *latest* handleGoogleResponse is — it's a new function
-  // object every render. A ref sidesteps both the react-hooks/exhaustive-deps
-  // warning and the actual stale-closure risk without re-injecting the
-  // Google script on every render.
-  const handleGoogleResponseRef = useRef(handleGoogleResponse)
-  useEffect(() => {
-    handleGoogleResponseRef.current = handleGoogleResponse
-  })
-
-  useEffect(() => {
-    // Load Google Sign-In script
-    const script = document.createElement('script')
-    script.src = 'https://accounts.google.com/gsi/client'
-    script.async = true
-    script.defer = true
-    document.body.appendChild(script)
-
-    script.onload = () => {
-      if (window.google) {
-        window.google.accounts.id.initialize({
-          client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID || 'YOUR_GOOGLE_CLIENT_ID',
-          callback: (response: GoogleCredentialResponse) => handleGoogleResponseRef.current(response),
-        })
-      }
-    }
-
-    return () => {
-      document.body.removeChild(script)
-    }
-  }, [])
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const send = async (endpoint: string, body: object) => {
     setError(null)
     setIsLoading(true)
-
     try {
-      const endpoint = isRegister ? '/api/auth/register' : '/api/auth/login'
-      const payload = isRegister
-        ? { email, password, display_name: displayName }
-        : { email, password }
-
       const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(body),
       })
-
       if (!response.ok) {
-        const data = await response.json()
-        throw new Error(data.message || 'Authentication failed')
+        const data = await response.json().catch(() => ({}))
+        throw new Error(data.error || 'Could not sign in')
       }
-
-      const data = await response.json()
-
-      // Store tokens
-      localStorage.setItem('access_token', data.access_token)
-      if (data.refresh_token) {
-        localStorage.setItem('refresh_token', data.refresh_token)
-      }
-      localStorage.setItem('user', JSON.stringify(data.user))
-
-      // Redirect by reloading
-      onLoginSuccess()
+      window.location.reload()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'An error occurred')
-    } finally {
+      setError(err instanceof Error ? err.message : 'Could not sign in')
       setIsLoading(false)
     }
+  }
+
+  // Google's script is fetched only if the server is set up for it.
+  const clientId = status.google_client_id
+  useEffect(() => {
+    if (!clientId) return
+    const script = document.createElement('script')
+    script.src = 'https://accounts.google.com/gsi/client'
+    script.async = true
+    script.onload = () => {
+      if (!window.google || !googleButton.current) return
+      window.google.accounts.id.initialize({
+        client_id: clientId,
+        callback: ({ credential }) => send('/api/auth/google', { credential }),
+      })
+      window.google.accounts.id.renderButton(googleButton.current, { theme: 'filled_black', size: 'large' })
+    }
+    document.body.appendChild(script)
+    return () => script.remove()
+  }, [clientId])
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    return isRegister
+      ? send('/api/auth/register', { email, password, display_name: displayName })
+      : send('/api/auth/login', { email, password })
   }
 
   return (
@@ -241,7 +175,7 @@ export default function Login() {
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={isRegister ? 'SecurePassword123!' : 'Your password'}
+                  autoComplete={isRegister ? 'new-password' : 'current-password'}
                   required
                   minLength={isRegister ? 12 : 1}
                   className="w-full pl-10 pr-4 py-2 rounded-lg bg-white/5 border pn-bd pn-text text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500/30 outline-none transition-colors"
@@ -271,38 +205,15 @@ export default function Login() {
             </button>
           </form>
 
-          {/* Divider */}
-          <div className="mt-6 pt-6 border-t pn-bd/50">
-            <div className="flex items-center justify-center mb-6">
-              <span className="pn-faint text-xs">or continue with</span>
+          {clientId && (
+            <div className="mt-6 pt-6 border-t pn-bd/50">
+              <div className="pn-faint text-xs text-center mb-4">or continue with</div>
+              <div ref={googleButton} className="flex justify-center" />
             </div>
+          )}
 
-            {/* Google Sign-In Button */}
-            <div className="mb-6">
-              <button
-                onClick={() => {
-                  if (window.google) {
-                    window.google.accounts.id.renderButton(
-                      document.getElementById('google-signin-button')!,
-                      {
-                        theme: 'dark',
-                        size: 'large',
-                        width: '100%',
-                      }
-                    )
-                  }
-                }}
-                className="w-full flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-white/10 hover:bg-white/20 border pn-bd text-white font-medium text-sm transition-colors"
-              >
-                <Globe size={16} />
-                Sign in with Google
-              </button>
-              <div id="google-signin-button" className="mt-2" />
-            </div>
-          </div>
-
-          {/* Toggle Register/Login */}
-          <div className="text-center">
+          {status.can_register ? (
+          <div className="text-center mt-6">
             <p className="text-sm pn-faint">
               {isRegister ? 'Already have an account?' : "Don't have an account?"}{' '}
               <button
@@ -319,21 +230,9 @@ export default function Login() {
               </button>
             </p>
           </div>
-        </div>
-
-        {/* Demo Credentials (Dev only) */}
-        <div className="mt-6 p-4 rounded-lg bg-blue-900/20 border border-blue-700/50">
-          <p className="text-xs text-blue-300 mb-2 font-semibold">Demo Credentials (Dev)</p>
-          <button
-            onClick={() => {
-              setEmail('demo@example.com')
-              setPassword('DemoPassword123!')
-              setIsRegister(false)
-            }}
-            className="text-xs text-blue-400 hover:text-blue-300 underline"
-          >
-            Fill demo email/password
-          </button>
+          ) : (
+            <p className="text-center mt-6 text-sm pn-faint">Ask an administrator to add an account for you.</p>
+          )}
         </div>
 
         {/* Footer */}

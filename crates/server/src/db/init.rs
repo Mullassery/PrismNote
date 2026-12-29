@@ -47,13 +47,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_database_initialization() {
-        let db_path = "/tmp/test_prismnote.db";
-        // Clean up before test
-        let _ = std::fs::remove_file(db_path);
-
-        let pool = initialize_database(db_path)
-            .await
-            .expect("Failed to initialize database");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let db_path = path.to_str().unwrap();
+        initialize_database(db_path).await.unwrap();
+        // Again, as on every later start.
+        let pool = initialize_database(db_path).await.unwrap();
 
         // Verify tables were created
         let result: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
@@ -61,9 +60,6 @@ mod tests {
             .await
             .expect("Failed to query users table");
 
-        assert_eq!(result.0, 0, "Users table should be empty after creation");
-
-        // Clean up
-        std::fs::remove_file(db_path).ok();
+        assert_eq!(result.0, 2, "only the two built-in users");
     }
 }

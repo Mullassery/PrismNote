@@ -383,7 +383,22 @@ impl DockerExecutor {
                 // daemon. Kill the container explicitly by name; `--rm`
                 // then removes it once it stops. Best-effort: ignore
                 // failures from an already-gone container.
-                let _ = self.run(&["kill", &name]).await;
+                //
+                // On a slow daemon the container may not exist yet, so the
+                // kill finds nothing and the code would later start with no
+                // time limit. Keep trying in the background until it lands.
+                if !matches!(self.run(&["kill", &name]).await, Ok((0, _, _))) {
+                    let docker = Self::new(Some(self.docker_host.clone()));
+                    let name = name.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..120 {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            if matches!(docker.run(&["kill", &name]).await, Ok((0, _, _))) {
+                                break;
+                            }
+                        }
+                    });
+                }
                 Ok(ExecutionResult {
                     container_id: name,
                     exit_code: -1,
@@ -407,9 +422,9 @@ impl DockerExecutor {
         // `ls -la --time-style=+%Y-%m-%dT%H:%M:%S` gives a stable,
         // parseable format across the GNU coreutils present in common
         // sandbox base images (debian/ubuntu-derived).
-        let list_cmd = format!("ls -la --time-style=+%Y-%m-%dT%H:%M:%S {path}");
+        let format = "--time-style=+%Y-%m-%dT%H:%M:%S";
         let (code, stdout, stderr) = self
-            .run(&["exec", container_id, "sh", "-c", &list_cmd])
+            .run(&["exec", "--", container_id, "ls", "-la", format, "--", path])
             .await?;
         if code != 0 {
             return Err(format!("failed to list '{path}' in container: {stderr}"));
@@ -446,7 +461,9 @@ impl DockerExecutor {
         container_id: &str,
         path: &str,
     ) -> Result<String, String> {
-        let (code, stdout, stderr) = self.run(&["exec", container_id, "cat", path]).await?;
+        let (code, stdout, stderr) = self
+            .run(&["exec", "--", container_id, "cat", "--", path])
+            .await?;
         if code != 0 {
             return Err(format!("failed to read '{path}' from container: {stderr}"));
         }
@@ -459,17 +476,19 @@ impl DockerExecutor {
         path: &str,
         content: String,
     ) -> Result<(), String> {
-        // Stream the content over stdin to `sh -c 'cat > path'` rather than
-        // interpolating it into a shell command (avoids quoting/injection
-        // issues entirely).
+        // The content goes over stdin and the path as an argument, so neither
+        // is read as shell code.
         let mut command = Command::new("docker");
         command.args([
             "exec",
             "-i",
+            "--",
             container_id,
             "sh",
             "-c",
-            &format!("cat > {path}"),
+            "cat > \"$1\"",
+            "sh",
+            path,
         ]);
         if self.docker_host != DEFAULT_DOCKER_HOST {
             command.env("DOCKER_HOST", &self.docker_host);
@@ -926,7 +945,7 @@ mod tests {
         // the daemon observes the process exit, so a single immediate check
         // here raced actual cleanup under concurrent test-suite load. Poll
         // with a bounded timeout instead of asserting on the first sample.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut ps_stdout = String::new();
         loop {
             let (_, stdout, _) = executor

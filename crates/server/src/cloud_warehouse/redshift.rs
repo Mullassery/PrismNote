@@ -175,7 +175,7 @@ pub async fn execute_query(
         .await
         .context("Redshift connection failed")?;
 
-    let rows = sqlx::query(query)
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query.to_owned()))
         .fetch_all(&pool)
         .await
         .context("Redshift query execution failed")?;

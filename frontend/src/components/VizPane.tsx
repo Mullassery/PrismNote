@@ -16,6 +16,7 @@ import { getNotebookState, getReduxDispatch } from '../hooks/useNotebookRedux'
 import { addCell, createNotebook, updateCell } from '../store/notebookSlice'
 import { apiErrorMessage } from '../lib/errors'
 import type { ExplorerTarget } from './DataExplorer'
+import { HtmlFrame } from './HtmlOutput'
 
 // Every explore op and kernel-variable lookup targets a specific notebook's
 // own kernel now (notebooks used to share one global kernel). This file
@@ -144,7 +145,7 @@ function Gallery() {
         onMouseLeave={() => { dragging.current = null }}>
         <div className="absolute inset-0 flex items-center justify-center cursor-grab active:cursor-grabbing">
           {cur?.html ? (
-            <iframe title="plot" srcDoc={cur.html} className="w-full h-full border-0 bg-white" />
+            <HtmlFrame html={cur.html} fill />
           ) : (
             <img src={dataUrl() ?? ''} alt={`plot ${currentIndex + 1}`}
               draggable={false}

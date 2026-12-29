@@ -1,8 +1,10 @@
-import MDPreview from '@uiw/react-markdown-preview'
+import Markdown from './Markdown'
 import { useEffect, useState } from 'react'
 import { AlertTriangle, ChevronRight } from 'lucide-react'
+import { outputLimit } from '../lib/preferences'
 import { parseTraceback } from '../lib/pyerror'
 import DataFrameView from './DataFrameView'
+import HtmlOutput from './HtmlOutput'
 import { usePlots } from '../hooks/usePlots'
 import { isDataFrame, type CellOutput, type MimeValue, type WidgetSpec } from '../types/notebook'
 
@@ -92,6 +94,21 @@ function ErrorOutput({ output }: { output: CellOutput }) {
   )
 }
 
+/** Text up to the length chosen in Settings, and the rest on request. */
+function LongText({ text, className }: { text: string; className: string }) {
+  const [all, setAll] = useState(false)
+  const limit = outputLimit()
+  if (text.length <= limit) return <pre className={className}>{text}</pre>
+  return (
+    <>
+      <pre className={className}>{all ? text : text.slice(0, limit)}</pre>
+      <button onClick={() => setAll(!all)} className="mt-1 text-[12px] text-blue-400 hover:underline">
+        {all ? 'Show less' : `Show all ${text.length.toLocaleString()} characters`}
+      </button>
+    </>
+  )
+}
+
 export default function Output({ output, onWidget }: OutputProps) {
   // Register figures into the plots store so the Visualization Pane gallery
   // collects them. Deduped by content, so re-renders don't pile up.
@@ -110,7 +127,7 @@ export default function Output({ output, onWidget }: OutputProps) {
   if (md) {
     return (
       <div className="bg-slate-800 p-3 rounded">
-        <MDPreview
+        <Markdown
           source={asText(md)}
           style={{ backgroundColor: 'transparent', color: '#e5e7eb' }}
         />
@@ -127,23 +144,19 @@ export default function Output({ output, onWidget }: OutputProps) {
   switch (output.output_type) {
     case 'stream':
       return (
-        <pre className="bg-slate-800 p-3 rounded text-sm text-gray-300 overflow-x-auto font-mono">
-          {Array.isArray(output.text) ? output.text.join('') : output.text}
-        </pre>
+        <LongText
+          className="bg-slate-800 p-3 rounded text-sm text-gray-300 overflow-x-auto font-mono"
+          text={asText(output.text)}
+        />
       )
     case 'execute_result':
       return (
         <div className="bg-slate-800 p-3 rounded text-sm text-gray-300">
           {output.data?.['text/plain'] && (
-            <pre className="font-mono overflow-x-auto">
-              {asText(output.data['text/plain'])}
-            </pre>
+            <LongText className="font-mono overflow-x-auto" text={asText(output.data['text/plain'])} />
           )}
           {output.data?.['text/html'] && (
-            <div
-              className="viz-container"
-              dangerouslySetInnerHTML={{ __html: asText(output.data['text/html']) }}
-            />
+            <HtmlOutput html={asText(output.data['text/html'])} />
           )}
         </div>
       )
@@ -159,10 +172,7 @@ export default function Output({ output, onWidget }: OutputProps) {
             />
           )}
           {output.data?.['text/html'] && (
-            <div
-              className="viz-container"
-              dangerouslySetInnerHTML={{ __html: asText(output.data['text/html']) }}
-            />
+            <HtmlOutput html={asText(output.data['text/html'])} />
           )}
           {output.data?.['application/json'] && (
             <pre className="font-mono text-xs overflow-x-auto text-gray-300">

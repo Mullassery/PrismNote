@@ -4,11 +4,13 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+/// How long a sign-in lasts.
+pub const SESSION_DAYS: i64 = 7;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionData {
     pub session_id: String,
     pub user_id: String,
-    pub jwt_token: String,
     pub created_at: String,
     pub expires_at: String,
     pub last_activity: String,
@@ -30,28 +32,19 @@ impl SessionManager {
     pub async fn create_session(
         &self,
         user_id: &str,
-        jwt_token: &str,
         ip_address: Option<String>,
         user_agent: Option<String>,
     ) -> Result<SessionData> {
         let session_id = format!("sess-{}", Uuid::new_v4());
         let now = Utc::now();
-        let expires_at = now + Duration::hours(8); // 8 hour idle timeout
-        let max_duration = now + Duration::days(30); // 30 day absolute max
-
-        let expiry = if expires_at < max_duration {
-            expires_at
-        } else {
-            max_duration
-        };
+        let expiry = now + Duration::days(SESSION_DAYS);
 
         sqlx::query(
             "INSERT INTO sessions (session_id, user_id, jwt_token, created_at, expires_at, last_activity, ip_address, user_agent, is_active)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)"
+             VALUES (?, ?, '', ?, ?, ?, ?, ?, 1)"
         )
         .bind(&session_id)
         .bind(user_id)
-        .bind(jwt_token)
         .bind(now.to_rfc3339())
         .bind(expiry.to_rfc3339())
         .bind(now.to_rfc3339())
@@ -63,7 +56,6 @@ impl SessionManager {
         Ok(SessionData {
             session_id,
             user_id: user_id.to_string(),
-            jwt_token: jwt_token.to_string(),
             created_at: now.to_rfc3339(),
             expires_at: expiry.to_rfc3339(),
             last_activity: now.to_rfc3339(),
@@ -76,7 +68,7 @@ impl SessionManager {
     /// Validate a session (check if active and not expired)
     pub async fn validate_session(&self, session_id: &str) -> Result<bool> {
         let row: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM sessions WHERE session_id = ? AND is_active = 1 AND expires_at > datetime('now')"
+            "SELECT COUNT(*) FROM sessions WHERE session_id = ? AND is_active = 1 AND julianday(expires_at) > julianday('now')"
         )
         .bind(session_id)
         .fetch_one(&self.pool)
@@ -87,8 +79,8 @@ impl SessionManager {
 
     /// Get session by ID
     pub async fn get_session(&self, session_id: &str) -> Result<Option<SessionData>> {
-        let row = sqlx::query_as::<_, (String, String, String, String, String, String, Option<String>, Option<String>, bool)>(
-            "SELECT session_id, user_id, jwt_token, created_at, expires_at, last_activity, ip_address, user_agent, is_active
+        let row = sqlx::query_as::<_, (String, String, String, String, String, Option<String>, Option<String>, bool)>(
+            "SELECT session_id, user_id, created_at, expires_at, last_activity, ip_address, user_agent, is_active
              FROM sessions WHERE session_id = ?"
         )
         .bind(session_id)
@@ -98,13 +90,12 @@ impl SessionManager {
         Ok(row.map(|r| SessionData {
             session_id: r.0,
             user_id: r.1,
-            jwt_token: r.2,
-            created_at: r.3,
-            expires_at: r.4,
-            last_activity: r.5,
-            ip_address: r.6,
-            user_agent: r.7,
-            is_active: r.8,
+            created_at: r.2,
+            expires_at: r.3,
+            last_activity: r.4,
+            ip_address: r.5,
+            user_agent: r.6,
+            is_active: r.7,
         }))
     }
 
@@ -140,9 +131,9 @@ impl SessionManager {
 
     /// Get active sessions for a user
     pub async fn get_user_sessions(&self, user_id: &str) -> Result<Vec<SessionData>> {
-        let rows = sqlx::query_as::<_, (String, String, String, String, String, String, Option<String>, Option<String>, bool)>(
-            "SELECT session_id, user_id, jwt_token, created_at, expires_at, last_activity, ip_address, user_agent, is_active
-             FROM sessions WHERE user_id = ? AND is_active = 1 AND expires_at > datetime('now')"
+        let rows = sqlx::query_as::<_, (String, String, String, String, String, Option<String>, Option<String>, bool)>(
+            "SELECT session_id, user_id, created_at, expires_at, last_activity, ip_address, user_agent, is_active
+             FROM sessions WHERE user_id = ? AND is_active = 1 AND julianday(expires_at) > julianday('now')"
         )
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -153,23 +144,23 @@ impl SessionManager {
             .map(|r| SessionData {
                 session_id: r.0,
                 user_id: r.1,
-                jwt_token: r.2,
-                created_at: r.3,
-                expires_at: r.4,
-                last_activity: r.5,
-                ip_address: r.6,
-                user_agent: r.7,
-                is_active: r.8,
+                created_at: r.2,
+                expires_at: r.3,
+                last_activity: r.4,
+                ip_address: r.5,
+                user_agent: r.6,
+                is_active: r.7,
             })
             .collect())
     }
 
     /// Cleanup expired sessions (run periodically)
     pub async fn cleanup_expired(&self) -> Result<u64> {
-        let result =
-            sqlx::query("UPDATE sessions SET is_active = 0 WHERE expires_at <= datetime('now')")
-                .execute(&self.pool)
-                .await?;
+        let result = sqlx::query(
+            "UPDATE sessions SET is_active = 0 WHERE julianday(expires_at) <= julianday('now')",
+        )
+        .execute(&self.pool)
+        .await?;
 
         Ok(result.rows_affected())
     }
@@ -177,7 +168,7 @@ impl SessionManager {
     /// Enforce concurrent session limit for a user (max N sessions)
     pub async fn enforce_session_limit(&self, user_id: &str, max_sessions: i64) -> Result<()> {
         let sessions = sqlx::query_as::<_, (String,)>(
-            "SELECT session_id FROM sessions WHERE user_id = ? AND is_active = 1 AND expires_at > datetime('now')
+            "SELECT session_id FROM sessions WHERE user_id = ? AND is_active = 1 AND julianday(expires_at) > julianday('now')
              ORDER BY last_activity DESC"
         )
         .bind(user_id)
@@ -192,5 +183,36 @@ impl SessionManager {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sessions_end_when_revoked_or_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let pool = crate::db::init::initialize_database(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let manager = SessionManager::new(pool.clone());
+        let session = manager.create_session("local", None, None).await.unwrap();
+        let id = &session.session_id;
+        assert!(manager.validate_session(id).await.unwrap());
+        assert_eq!(manager.get_user_sessions("local").await.unwrap().len(), 1);
+
+        // Expired a minute ago, so still today.
+        sqlx::query("UPDATE sessions SET expires_at = ?")
+            .bind((Utc::now() - Duration::minutes(1)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!manager.validate_session(id).await.unwrap());
+
+        let session = manager.create_session("local", None, None).await.unwrap();
+        manager.revoke_session(&session.session_id).await.unwrap();
+        assert!(!manager.validate_session(&session.session_id).await.unwrap());
     }
 }

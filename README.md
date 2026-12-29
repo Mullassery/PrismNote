@@ -50,13 +50,26 @@ make build            # creates target/release/prismnote
 
 Use `make build` rather than `cargo build` alone, which leaves out the web interface.
 
+## New in 1.13.0
+
+- **Sign-in with accounts**, if you want it. See [Accounts](#accounts).
+- **Cells in other languages** run in that language. Before, they ran as Python.
+- **SQL from a question**, and an assistant that changes your notebook after you agree to each step.
+- **No made-up results.** Quality scores, previews, the catalog, lineage, dbt and Airflow show real data or say what is missing.
+- **Works offline.** The code editor no longer loads from the internet.
+- **Security updates** for packages with known vulnerabilities.
+
+**When you upgrade:** cells no longer stop after 60 seconds; set `PRISMNOTE_CELL_TIMEOUT` if you want a limit. The `ai` and `openai` extras are gone; nothing used them. The full list is in the [changelog](https://github.com/Mullassery/PrismNote/blob/main/CHANGELOG.md).
+
 ## Features
 
 - **Jupyter-compatible notebooks.** Each notebook has its own Python kernel, variables carry over between cells, and errors show real tracebacks. Files are saved as valid nbformat 4.5.
 - **SQL cells.** Pick SQL as the cell language and choose a saved SQLite, DuckDB, PostgreSQL or MySQL connection. Or start a Python cell with a line containing only `%sql` to query your pandas DataFrames by name (needs `pip install duckdb`).
+- **Other languages.** JavaScript, TypeScript, R, Julia, Go, Rust, C++, Scala, Zig, Mojo and CUDA cells run if that language is installed on your computer. Each cell runs as its own program, so it does not share variables with other cells.
 - **Shell and Markdown.** Start a cell with `%sh`, `!command` or `%md`.
 - **Data tools.** Browse data files, profile columns and build charts without writing code.
-- **AI help, off by default.** Explain, fix, complete and edit code with Claude, OpenAI or a local Ollama model. Set it up in Settings.
+- **Data catalog.** See tables, columns likely to hold personal data, quality checks, where a column comes from, and how database tables relate.
+- **AI help, off by default.** Explain, fix, complete and edit code, or write SQL from a question, with Claude, OpenAI or a local Ollama model. Set it up in Settings.
 - **Git and a terminal** inside the app.
 - **Scheduled jobs**, with export to an Airflow DAG.
 
@@ -67,13 +80,13 @@ Use `make build` rather than `cargo build` alone, which leaves out the web inter
 
 ## Limits to know about
 
-- **Cells run Python, SQL, shell and Markdown.** The language menu also lists R, Julia, Rust, Go and others, but choosing one only changes the highlighting. The code still runs as Python.
 - **Notebook cells are not sandboxed.** They run with your own permissions, as in Jupyter, so don't run code you don't trust. A Docker sandbox for Python, shell, JavaScript and Ruby exists, but only through the API.
-- **For one person on one machine.** The server listens on 127.0.0.1 only. Sign-in does not check passwords, so don't expose it to a network.
-- **A cell stops after 60 seconds**, and `input()` does not work.
+- **For one computer.** The server listens on 127.0.0.1 only, and hosting it for others is not supported. People who share the computer can have [separate accounts](#accounts).
+- **Cells have no time limit** unless you set `PRISMNOTE_CELL_TIMEOUT`. `input()` does not work; use `prism.input(name)`.
 - **Kernels keep running** until you restart them or stop the server.
-- **Only through the API, with no screen in the app:** cloud storage, GitHub sync, dbt, Kubernetes and RunPod fine-tuning.
-- **Data-quality scores are placeholders**, not measurements.
+- **Only through the API, with no screen in the app:** cloud storage, GitHub sync, dbt, Airflow runs, Rill dashboards and comments.
+- **Not built:** Kubernetes deployment, and fine-tuning beyond recording a job. The API says so instead of pretending.
+- **Auto-save is off** until you turn it on in Settings.
 - **MongoDB is not supported.**
 
 ## Project status
@@ -86,17 +99,22 @@ Actively developed by a single maintainer. Changes in each version are in the [c
 
 | Area | Tested | How | Not tested |
 |---|---|---|---|
-| Notebook kernel, files, permissions | **Well** | 190 Rust tests with a real Python kernel | Cells that run longer than a minute, recovery after a kernel crash |
+| Notebook kernel, files, permissions | **Well** | 225 Rust tests with a real Python kernel | Very long runs, Windows |
+| Accounts and sign-in | **Well** | Rust tests of passwords, sessions and who may open what | Google sign-in with a real Google account |
+| Other languages | **Partly** | The menu is checked against the kernel, and JavaScript is run | Languages not installed on the test computer |
+| AI features | **Partly** | Local stand-ins for Ollama, Claude, OpenAI and Tavily | The real services |
+| dbt, Airflow, Rill | **Partly** | Saved examples of their files and answers | Real dbt, Airflow and Rill projects |
 | SQLite and DuckDB cells | **Well** | Real databases | No known gap |
 | PostgreSQL cells | **Partly** | One round trip on a real server. The test passes without running when there is no server | Permissions, large results |
-| MySQL cells, Docker sandbox | **Partly** | The tests pass without running when there is no server or no Docker | They have not run in CI |
-| Web interface | **Partly** | 131 unit tests, and 69 browser tests without a server | Several people working at once |
+| MySQL cells | **Partly** | One round trip on real MySQL 8 servers, with and without encryption. The test passes without running when there is no server | Permissions, large results |
+| Docker sandbox | **Partly** | Real containers, including time and memory limits. The tests pass without running when there is no Docker | Windows |
+| Web interface | **Partly** | 44 unit tests, and 69 browser tests without a server in Chromium, Firefox and WebKit | Several people working at once |
 | Python helpers (`security`, `rate_limit`, `sql_validator`) | **Partly** | Unit tests | Not connected to the server. `security` and `middleware` need FastAPI, which `pip install prismnote` does not add |
-| Cloud warehouses, Kubernetes, storage | **No** | Only the shape of requests | Real accounts |
+| Cloud warehouses, Kubernetes, storage | **No** | Only the shape of requests. The Redshift connector also ran a query on a PostgreSQL server | Real accounts |
 | Released binaries | **Partly** | Started and ran a cell on macOS (both processors) and Ubuntu 24.04 (both processors) | Windows: only that it starts |
-| Extras `sql`, `postgres`, `duckdb`, `cloud`, `spark` | **No** | No test | They cannot be installed at the moment |
+| Extras `sql`, `postgres`, `mysql`, `duckdb`, `cloud`, `spark` | **Partly** | A matching set of versions exists for Python 3.9 to 3.13 | The cloud and Spark packages in use |
 
-Last checked: 2026-12-27.
+Last checked: 2026-12-28.
 
 ## Semantic notebook diff/merge
 
@@ -111,6 +129,12 @@ python -m prismnote.notebook_diff merge base.ipynb local.ipynb remote.ipynb --ou
 
 It never rewrites a notebook unless `merge` is explicitly called. Output-only
 changes are ignored by nbdime rather than shown as code changes.
+
+## Accounts
+
+By default there is no sign-in: whoever uses the computer uses PrismNote. To give people separate accounts, start it with `PRISMNOTE_REQUIRE_LOGIN=1`. The first account made is the administrator, who adds the others in Settings.
+
+Notebooks belong to the account that made them. Databases, scheduled jobs and AI settings are shared. Accounts do not protect files: anyone who can run a cell can read what the PrismNote process can read, including other notebooks. See [SECURITY.md](https://github.com/Mullassery/PrismNote/blob/main/SECURITY.md).
 
 ## Configuration
 
@@ -132,7 +156,7 @@ cd frontend && npm install && npm run dev     # interface on http://localhost:51
 - [docs/README.md](https://github.com/Mullassery/PrismNote/blob/main/docs/README.md) — documentation index
 - [Getting Started](https://github.com/Mullassery/PrismNote/blob/main/docs/guides/GETTING_STARTED.md) · [Multi-Language Support](https://github.com/Mullassery/PrismNote/blob/main/docs/guides/MULTI_LANGUAGE_SUPPORT.md) · [Multi-Terminal](https://github.com/Mullassery/PrismNote/blob/main/docs/guides/MULTI_TERMINAL_GUIDE.md) · [Execution Backends](https://github.com/Mullassery/PrismNote/blob/main/docs/guides/EXECUTION_BACKENDS.md)
 - [API Reference](https://github.com/Mullassery/PrismNote/blob/main/docs/reference/API_REFERENCE.md) · [Settings](https://github.com/Mullassery/PrismNote/blob/main/docs/reference/SETTINGS_REFERENCE.md) · [Security](https://github.com/Mullassery/PrismNote/blob/main/SECURITY.md)
-- [docs/internal/ROADMAP_HONEST.md](https://github.com/Mullassery/PrismNote/blob/main/docs/internal/ROADMAP_HONEST.md) — audit of open problems (written for 1.11.1)
+- [docs/internal/ROADMAP_HONEST.md](https://github.com/Mullassery/PrismNote/blob/main/docs/internal/ROADMAP_HONEST.md) — open problems
 
 ## Contributing
 

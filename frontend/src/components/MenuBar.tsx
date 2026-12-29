@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Sun, Moon } from 'lucide-react'
-import { useNotebookStore, getNotebookState } from '../hooks/useNotebookRedux'
+import { useNotebookStore, getNotebookState, runCells } from '../hooks/useNotebookRedux'
 import { toIpynb } from '../lib/ipynb'
 import { useWorkspace, openNotebookFile, saveJsonAs, saveTextAs } from '../hooks/useWorkspace'
 import { restartKernel, interruptKernel } from '../api/kernel'
@@ -71,15 +71,9 @@ const [open, setOpen] = useState<string | null>(null)
 
   const srcOf = (c: Cell) => cellSourceText(c.source)
 
-  const runRange = async (from: number, to: number) => {
-    if (!currentNotebook) return
-    for (let i = from; i < to; i++) {
-      if (currentNotebook.cells[i]?.cell_type === 'code') await executeCell(i)
-    }
-  }
-  const runAll = () => runRange(0, currentNotebook?.cells.length ?? 0)
-  const runAbove = () => sel != null && runRange(0, sel)
-  const runBelow = () => sel != null && runRange(sel + 1, currentNotebook?.cells.length ?? 0)
+  const runAll = () => runCells()
+  const runAbove = () => sel != null && runCells(0, sel)
+  const runBelow = () => sel != null && runCells(sel + 1)
   const runSelected = () => sel != null && executeCell(sel)
   const restartAndRunAll = async () => {
     if (!currentNotebook || !confirm('Restart the kernel and run all cells?')) return

@@ -1,5 +1,8 @@
 # PrismNote API Reference
 
+> **Out of date.** Written for 1.3, and several answers it shows were placeholders. See the current
+> [list of routes](./API_REFERENCE.md).
+
 Complete REST API documentation for PrismNote v1.3.0+
 
 **Base URL:** `http://localhost:8000/api`

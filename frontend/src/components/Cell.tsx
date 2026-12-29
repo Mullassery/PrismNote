@@ -2,24 +2,25 @@ import { notebookUrl } from '../lib/ipynb'
 import Editor, { DiffEditor } from '@monaco-editor/react'
 import type { Monaco } from '@monaco-editor/react'
 import type { editor as MonacoEditorNS } from 'monaco-editor'
-import axios from 'axios'
-import MDPreview from '@uiw/react-markdown-preview'
+import { useSelector } from 'react-redux'
+import { isCellRunning } from '../store/notebookSelectors'
+import type { RootState } from '../store/store'
+import Markdown from './Markdown'
 import { useEffect, useRef, useState, useCallback, memo } from 'react'
 import { Play, Trash2, Sparkles, Wand2, Check, X, Loader2, Square, ChevronDown, GripVertical } from 'lucide-react'
 import Output from './Output'
 import LanguageSelector from './LanguageSelector'
 import { useNotebookStore } from '../hooks/useNotebookRedux'
-import { aiEdit, aiFix, aiExplain } from '../api/ai'
+import { aiEdit, aiFix, aiExplain, aiSql } from '../api/ai'
 import { interruptKernel } from '../api/kernel'
 import { subscribeCellStream } from '../api/stream'
-import { registerOllamaCompletions, registerSqlCompletions } from '../api/autocomplete'
+import { linkModelToCell, registerOllamaCompletions, registerSqlCompletions } from '../api/autocomplete'
 import { registerPythonFormatter } from '../api/format'
+import { apiErrorMessage } from '../lib/errors'
 import { parseTraceback } from '../lib/pyerror'
 import { getMonacoMode, type CellLanguage } from '../lib/languages'
-import { executeSqlQuery, validateSqlQuery, type SqlExecutionError, type QueryResult } from '../lib/sqlExecutor'
 import SqlConnectionPicker from './SqlConnectionPicker'
-import SqlResultsView from './SqlResultsView'
-import type { Cell as CellData, CellOutput } from '../types/notebook'
+import { errorFromOutputs, type Cell as CellData } from '../types/notebook'
 
 interface CellProps {
   cell: CellData
@@ -28,46 +29,14 @@ interface CellProps {
 
 const isDark = () => document.documentElement.classList.contains('dark')
 
-/** Extract a user-facing message from an AI-endpoint failure: prefer the
- * backend's structured `suggestion` field (axios error response body), fall
- * back to the error's own message. */
-function aiErrorMessage(e: unknown): string {
-  if (axios.isAxiosError(e)) {
-    const data = e.response?.data as { suggestion?: string } | undefined
-    if (data?.suggestion) return data.suggestion
-    return e.message || 'AI request failed'
-  }
-  if (e instanceof Error) return e.message
-  return 'AI request failed'
-}
-
-/** Pull a human-readable error string out of a cell's outputs, if any. */
-function errorFromOutputs(outputs: CellOutput[]): string | null {
-  for (const o of outputs ?? []) {
-    if (o?.output_type === 'error') {
-      if (Array.isArray(o.traceback) && o.traceback.length) return o.traceback.join('\n')
-      if (o.ename || o.evalue) return `${o.ename ?? ''}: ${o.evalue ?? ''}`.trim()
-      if (Array.isArray(o.text)) return o.text.join('')
-      if (typeof o.text === 'string') return o.text
-    }
-  }
-  return null
-}
-
 function CellInner({ cell, cellIndex }: CellProps) {
   const [isEditing, setIsEditing] = useState(!cell.source.length)
   const [collapsed, setCollapsed] = useState(false)
   const { updateCell, deleteCell, executeCell, currentNotebook } = useNotebookStore()
-  const [isExecuting, setIsExecuting] = useState(false)
+  const isExecuting = useSelector((state: RootState) => isCellRunning(state, cell.id))
   const [liveOut, setLiveOut] = useState('')
 
-  // Language support
-  const [language, setLanguage] = useState<CellLanguage>(cell.language || 'python')
-
-  // SQL-specific state
-  const [selectedSqlConnection, setSelectedSqlConnection] = useState(cell.sqlConnection || '')
-  const [sqlResult, setSqlResult] = useState<QueryResult | null>(null)
-  const [sqlError, setSqlError] = useState<SqlExecutionError | null>(null)
+  const language: CellLanguage = cell.language || 'python'
 
   // AI state
   const [aiOpen, setAiOpen] = useState(false)
@@ -127,53 +96,9 @@ function CellInner({ cell, cellIndex }: CellProps) {
     return subscribeCellStream(cell.id, (text) => setLiveOut((prev) => prev + text))
   }, [cell.id, cell.cell_type])
 
-  const handleRun = async () => {
-    setIsExecuting(true)
+  const handleRun = () => {
     setLiveOut('')
-    setSqlResult(null)
-    setSqlError(null)
-
-    try {
-      // SQL execution path
-      if (language === 'sql') {
-        if (!selectedSqlConnection) {
-          setSqlError({
-            message: 'Please select a database connection',
-            dialect: 'sql',
-            originalError: 'No connection selected',
-          })
-          setIsExecuting(false)
-          return
-        }
-
-        const code = Array.isArray(cell.source) ? cell.source.join('') : cell.source
-
-        // Validate query
-        const validation = validateSqlQuery(code)
-        if (validation.warning) {
-          console.warn('SQL warning:', validation.warning)
-        }
-
-        // Execute query
-        try {
-          const result = await executeSqlQuery(selectedSqlConnection, cell.sqlConnection || 'postgresql', code)
-          setSqlResult(result)
-          setSqlError(null)
-        } catch (error: unknown) {
-          // executeSqlQuery always rejects with a normalized SqlExecutionError
-          // (see lib/sqlExecutor.ts's toSqlExecutionError/empty-query throw).
-          setSqlError(error as SqlExecutionError)
-          setSqlResult(null)
-        }
-        return
-      }
-
-      // Python execution path (existing behavior)
-      await executeCell(cellIndex, language, selectedSqlConnection)
-    } finally {
-      setIsExecuting(false)
-      setLiveOut('')
-    }
+    return executeCell(cellIndex)
   }
 
   // Context = the other code cells, so the model knows the surrounding notebook.
@@ -209,10 +134,16 @@ function CellInner({ cell, cellIndex }: CellProps) {
     setAiBusy(true)
     setAiError(null)
     try {
-      const next = await aiEdit(sourceText, instruction, notebookContext())
+      const next = language === 'sql'
+        ? await aiSql(
+            sourceText.trim() ? `${instruction}\n\nChange this query:\n${sourceText}` : instruction,
+            cell.sqlConnection,
+            currentNotebook?.id
+          )
+        : await aiEdit(sourceText, instruction, notebookContext(), language)
       setProposal(next)
     } catch (e: unknown) {
-      setAiError(aiErrorMessage(e))
+      setAiError(apiErrorMessage(e, 'AI request failed'))
     } finally {
       setAiBusy(false)
     }
@@ -224,10 +155,10 @@ function CellInner({ cell, cellIndex }: CellProps) {
     setAiBusy(true)
     setAiError(null)
     try {
-      const next = await aiFix(sourceText, cellError)
+      const next = await aiFix(sourceText, cellError, language)
       setProposal(next)
     } catch (e: unknown) {
-      setAiError(aiErrorMessage(e))
+      setAiError(apiErrorMessage(e, 'AI request failed'))
     } finally {
       setAiBusy(false)
     }
@@ -239,9 +170,9 @@ function CellInner({ cell, cellIndex }: CellProps) {
     setAiError(null)
     setExplanation(null)
     try {
-      setExplanation(await aiExplain(sourceText))
+      setExplanation(await aiExplain(sourceText, language))
     } catch (e: unknown) {
-      setAiError(aiErrorMessage(e))
+      setAiError(apiErrorMessage(e, 'AI request failed'))
     } finally {
       setAiBusy(false)
     }
@@ -283,13 +214,15 @@ function CellInner({ cell, cellIndex }: CellProps) {
     // Refs are always current, so the commands never close over stale functions.
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyK, () => openAiRef.current())
     editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.Enter, () => handleRunRef.current())
+    const model = editor.getModel()
+    if (model) linkModelToCell(model, cell.id)
     registerOllamaCompletions(monaco)
     registerSqlCompletions(monaco)
     registerPythonFormatter(monaco)
     editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () =>
       editor.getAction('editor.action.formatDocument')?.run(),
     )
-  }, [])
+  }, [cell.id])
 
   return (
     <div className="pn-solid-bg rounded-lg border pn-bd overflow-hidden">
@@ -330,7 +263,6 @@ function CellInner({ cell, cellIndex }: CellProps) {
             <LanguageSelector
               value={language}
               onChange={(newLang) => {
-                setLanguage(newLang)
                 updateCell(cellIndex, { language: newLang })
               }}
               onlyExecutable={false}
@@ -343,9 +275,8 @@ function CellInner({ cell, cellIndex }: CellProps) {
           {/* SQL connection picker for SQL cells */}
           {cell.cell_type === 'code' && language === 'sql' && (
             <SqlConnectionPicker
-              selectedConnId={selectedSqlConnection}
+              selectedConnId={cell.sqlConnection}
               onSelect={(connId) => {
-                setSelectedSqlConnection(connId)
                 updateCell(cellIndex, { sqlConnection: connId })
               }}
             />
@@ -521,7 +452,7 @@ function CellInner({ cell, cellIndex }: CellProps) {
             />
           ) : (
             <div onClick={() => setIsEditing(true)} className="cursor-pointer hover:opacity-80">
-              <MDPreview
+              <Markdown
                 source={sourceText}
                 style={{ backgroundColor: 'transparent', color: '#e5e7eb' }}
               />
@@ -537,7 +468,7 @@ function CellInner({ cell, cellIndex }: CellProps) {
             <span className="text-xs text-blue-300 flex items-center gap-1"><Sparkles size={12} /> Explanation</span>
             <button onClick={() => setExplanation(null)} className="p-0.5 rounded pn-hover pn-faint"><X size={13} /></button>
           </div>
-          <MDPreview source={explanation} style={{ backgroundColor: 'transparent', color: 'inherit', fontSize: 13 }} />
+          <Markdown source={explanation} style={{ backgroundColor: 'transparent', color: 'inherit', fontSize: 13 }} />
         </div>
       )}
 
@@ -547,36 +478,6 @@ function CellInner({ cell, cellIndex }: CellProps) {
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" /> live
           </div>
           <pre className="whitespace-pre-wrap font-mono text-sm pn-text">{liveOut}</pre>
-        </div>
-      )}
-
-      {/* SQL results */}
-      {language === 'sql' && sqlResult && (
-        <div className="border-t pn-bd bg-[var(--pn-hover)] p-4">
-          <SqlResultsView result={sqlResult} />
-        </div>
-      )}
-
-      {/* SQL error */}
-      {language === 'sql' && sqlError && (
-        <div className="border-t pn-bd bg-red-900/20 p-4">
-          <div className="text-sm font-semibold text-red-400 mb-2">{sqlError.message}</div>
-          {sqlError.code && (
-            <div className="text-xs pn-faint mb-1">
-              Error code: <span className="font-mono">{sqlError.code}</span>
-            </div>
-          )}
-          {sqlError.line && (
-            <div className="text-xs pn-faint mb-1">Line {sqlError.line}</div>
-          )}
-          <details className="mt-2">
-            <summary className="text-xs pn-faint cursor-pointer hover:pn-text">
-              Raw error
-            </summary>
-            <pre className="mt-1 text-[10px] font-mono pn-faint bg-black/20 p-2 rounded overflow-auto max-h-40">
-              {sqlError.originalError}
-            </pre>
-          </details>
         </div>
       )}
 

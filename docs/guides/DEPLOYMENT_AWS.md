@@ -1,5 +1,9 @@
 # Deploying PrismNote on AWS
 
+> **This does not work.** PrismNote listens only on the computer it runs on, and hosting it is not
+> supported. The Docker image and compose files named below cannot be built or do not exist. This page
+> is kept as an early plan.
+
 Deploy PrismNote to AWS using ECS Fargate for serverless containers or EC2 for more control.
 
 ## Architecture Decision

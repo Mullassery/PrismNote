@@ -82,7 +82,7 @@ impl LibraryAdvisor {
         );
 
         // Call Claude API
-        let response_text = ai.call_api(&prompt).await?;
+        let response_text = ai.ask(&prompt).await?;
 
         // Parse JSON response
         let mut response: SuggestionsResponse =

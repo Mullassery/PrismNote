@@ -36,19 +36,21 @@ rust-embed = { version = "8", features = ["mime-guess"] }
 jsonwebtoken.workspace = true
 bcrypt.workspace = true
 rand.workspace = true
-sqlx = { workspace = true, features = ["postgres", "mysql", "bigdecimal"] }
+sqlx = { workspace = true, features = ["postgres", "mysql", "mysql-rsa", "bigdecimal"] }
 urlencoding = "2"
 hex.workspace = true
 hmac.workspace = true
 sha2.workspace = true
-tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "chrono"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls", "chrono"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-rsa = "0.9"
+rsa = "0.10"
 pem = "3"
 # Real embedded DuckDB execution (bundled = compiles DuckDB from source, no
 # system library required). duckdb's C API is synchronous, so query calls
 # are dispatched through `tokio::task::spawn_blocking` at the call site.
-duckdb = { version = "1", features = ["bundled"] }
+# Held on DuckDB 1.x: the 1.2xxxx crate versions are DuckDB 2, a major change to
+# take on purpose. 1.10506.1 is the first 1.x with a patched `zip`.
+duckdb = { version = ">=1.10506.1, <1.20000", features = ["bundled"] }
 
 [dev-dependencies]
 mockito = "1.4"

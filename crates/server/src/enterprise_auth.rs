@@ -83,23 +83,21 @@ pub struct AuthenticatedUser {
     pub manager: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JWTToken {
     pub access_token: String,
-    pub refresh_token: Option<String>,
-    pub token_type: String,
+    pub refresh_token: String,
     pub expires_in: u32,
-    pub issued_at: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JWTClaims {
-    pub sub: String, // subject (user_id)
-    pub email: String,
-    pub roles: Vec<String>, // role names as strings
-    pub exp: i64,           // expiration time (unix timestamp)
-    pub iat: i64,           // issued at time
-    pub nbf: i64,           // not before time
+    pub sub: String, // user_id
+    /// The session it belongs to. Ending the session ends the token.
+    pub sid: String,
+    /// "access", "refresh" or "cookie"
+    pub kind: String,
+    pub exp: i64,
+    pub iat: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -411,106 +409,65 @@ impl EnterpriseAuthManager {
         logs
     }
 
-    pub fn generate_jwt(&self, user_id: &str, email: &str, roles: &[UserRole]) -> Result<JWTToken> {
+    fn token(&self, user_id: &str, session_id: &str, kind: &str, life: Duration) -> Result<String> {
         let now = Utc::now();
-        let access_expiration = now + Duration::minutes(15); // 15 min access token
-        let refresh_expiration = now + Duration::days(7); // 7 day refresh token
-
-        // Access token claims
-        let access_claims = JWTClaims {
+        let claims = JWTClaims {
             sub: user_id.to_string(),
-            email: email.to_string(),
-            roles: roles.iter().map(|r| format!("{:?}", r)).collect(),
-            exp: access_expiration.timestamp(),
+            sid: session_id.to_string(),
+            kind: kind.to_string(),
+            exp: (now + life).timestamp(),
             iat: now.timestamp(),
-            nbf: now.timestamp(),
         };
+        let key = EncodingKey::from_secret(self.jwt_secret.as_bytes());
+        Ok(encode(&Header::default(), &claims, &key)?)
+    }
 
-        // Generate access token
-        let access_token = encode(
-            &Header::default(),
-            &access_claims,
-            &EncodingKey::from_secret(self.jwt_secret.as_bytes()),
-        )?;
-
-        // Refresh token claims (simpler, longer-lived)
-        let refresh_claims = JWTClaims {
-            sub: user_id.to_string(),
-            email: email.to_string(),
-            roles: vec!["refresh".to_string()],
-            exp: refresh_expiration.timestamp(),
-            iat: now.timestamp(),
-            nbf: now.timestamp(),
-        };
-
-        // Generate refresh token
-        let refresh_token = encode(
-            &Header::default(),
-            &refresh_claims,
-            &EncodingKey::from_secret(self.jwt_secret.as_bytes()),
-        )?;
-
+    pub fn generate_jwt(&self, user_id: &str, session_id: &str) -> Result<JWTToken> {
+        let session = Duration::days(crate::session::SESSION_DAYS);
         Ok(JWTToken {
-            access_token,
-            refresh_token: Some(refresh_token),
-            token_type: "Bearer".to_string(),
-            expires_in: 900, // 15 minutes in seconds
-            issued_at: now.to_rfc3339(),
+            access_token: self.token(user_id, session_id, "access", Duration::minutes(15))?,
+            refresh_token: self.token(user_id, session_id, "refresh", session)?,
+            expires_in: 15 * 60,
         })
     }
 
-    pub fn validate_jwt(&self, token: &str) -> Result<(JWTClaims, AuthenticatedUser)> {
-        let token_data = decode::<JWTClaims>(
-            token,
-            &DecodingKey::from_secret(self.jwt_secret.as_bytes()),
-            &Validation::default(),
-        )
-        .map_err(|e| anyhow::anyhow!("JWT validation failed: {}", e))?;
-
-        let claims = token_data.claims;
-
-        // Convert role strings back to UserRole enums
-        let roles: Vec<UserRole> = claims
-            .roles
-            .iter()
-            .filter_map(|r| match r.as_str() {
-                "Admin" => Some(UserRole::Admin),
-                "Manager" => Some(UserRole::Manager),
-                "Member" => Some(UserRole::Member),
-                "Guest" => Some(UserRole::Guest),
-                _ => None,
-            })
-            .collect();
-
-        let user = AuthenticatedUser {
-            user_id: claims.sub.clone(),
-            email: claims.email.clone(),
-            display_name: claims.email.split('@').next().unwrap_or("User").to_string(),
-            given_name: None,
-            family_name: None,
-            roles,
-            groups: vec![],
-            provider: AuthProvider::Local,
-            created_at: chrono::Local::now().to_rfc3339(),
-            last_login: chrono::Local::now().to_rfc3339(),
-            is_active: true,
-            department: None,
-            manager: None,
-        };
-
-        Ok((claims, user))
+    /// The token kept in the browser's cookie. Lasts as long as the session.
+    pub fn cookie_token(&self, user_id: &str, session_id: &str) -> Result<String> {
+        let session = Duration::days(crate::session::SESSION_DAYS);
+        self.token(user_id, session_id, "cookie", session)
     }
-}
 
-impl Default for EnterpriseAuthManager {
-    fn default() -> Self {
-        Self::new("default-secret".to_string())
+    /// Check a token's signature, expiry and `kind`: a refresh token must not
+    /// be accepted where an access token is expected.
+    pub fn validate_jwt(&self, token: &str, kind: &str) -> Result<JWTClaims> {
+        let key = DecodingKey::from_secret(self.jwt_secret.as_bytes());
+        let claims = decode::<JWTClaims>(token, &key, &Validation::default())?.claims;
+        anyhow::ensure!(claims.kind == kind, "not a token for this use");
+        Ok(claims)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refresh_token_is_not_an_access_token() {
+        let manager = EnterpriseAuthManager::new("secret".to_string());
+        let issued = manager.generate_jwt("u1", "s1").unwrap();
+        let claims = manager
+            .validate_jwt(&issued.access_token, "access")
+            .unwrap();
+        assert_eq!((claims.sub.as_str(), claims.sid.as_str()), ("u1", "s1"));
+        assert!(manager
+            .validate_jwt(&issued.refresh_token, "refresh")
+            .is_ok());
+        assert!(manager
+            .validate_jwt(&issued.refresh_token, "access")
+            .is_err());
+        let other = EnterpriseAuthManager::new("other".to_string());
+        assert!(other.validate_jwt(&issued.access_token, "access").is_err());
+    }
 
     #[test]
     fn test_aad_setup() {

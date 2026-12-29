@@ -161,3 +161,9 @@ def test_preview_route_reports_error(monkeypatch):
     assert resp.status_code == 400
     assert "prismnote[preview]" in resp.get_json()["message"]
 
+
+
+def test_notebook_routes_do_not_pretend_to_work():
+    client = _flask_client()
+    for response in (client.get("/notebooks"), client.post("/notebooks/n/execute", json={})):
+        assert response.status_code == 501

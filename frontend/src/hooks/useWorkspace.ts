@@ -1,3 +1,4 @@
+import axios from 'axios'
 import { create } from 'zustand'
 import { getReduxDispatch } from './useNotebookRedux'
 import { openNotebook } from '../store/notebookSlice'
@@ -57,6 +58,14 @@ export async function openNotebookHandle(handle: FileSystemFileHandle) {
   } catch (e) {
     alert(`Could not open ${handle.name}: ${e instanceof Error ? e.message : e}`)
   }
+}
+
+/** Open a .ipynb file of the server's computer. */
+export async function openServerNotebook(path: string, name: string) {
+  const res = await axios.get<{ content: string }>('/api/fs/read', { params: { path } })
+  const data: unknown = JSON.parse(res.data.content)
+  if (!isIpynbRaw(data)) throw new Error('Not a valid notebook')
+  getReduxDispatch()(openNotebook(fromIpynb(data, `local-${path}`, name)))
 }
 
 /** Ask for a .ipynb file and open it. */

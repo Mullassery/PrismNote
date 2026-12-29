@@ -74,9 +74,12 @@ impl DbtManager {
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new("dbt");
         c.current_dir(&self.project.path);
-        c.args(["--profiles-dir", &self.project.profiles_dir]);
-        c.args(["--target", &self.project.target]);
+        // After the subcommand, where dbt documents them.
         c.args(args);
+        c.args(["--profiles-dir", &self.project.profiles_dir]);
+        if !self.project.target.is_empty() {
+            c.args(["--target", &self.project.target]);
+        }
         c.stdin(Stdio::null());
         c.stdout(Stdio::piped());
         c.stderr(Stdio::piped());
@@ -120,28 +123,53 @@ impl DbtManager {
     /// Parses the project via `dbt parse` (no warehouse connection required)
     /// and reads the resulting `manifest.json` for model + column metadata.
     pub async fn list_models(&self) -> Result<Vec<DbtModel>, String> {
-        let (code, _stdout, stderr) = self.run(&["parse", "--quiet"]).await?;
+        let (code, stdout, stderr) = self.run(&["parse", "--quiet"]).await?;
         if code != 0 {
-            return Err(format!("dbt parse failed: {stderr}"));
+            // dbt reports most problems on stdout.
+            return Err(format!(
+                "dbt parse failed: {}",
+                format!("{stdout}{stderr}").trim()
+            ));
         }
         let manifest = std::fs::read_to_string(self.manifest_path())
             .map_err(|e| format!("dbt parse succeeded but manifest.json could not be read: {e}"))?;
         parse_models_from_manifest(&manifest)
     }
 
+    /// The results `dbt` wrote since `start`. An older file is from another
+    /// run, so if there is nothing newer, say what dbt said instead.
+    fn fresh_results(
+        &self,
+        start: std::time::SystemTime,
+        stdout: &str,
+        stderr: &str,
+    ) -> Result<String, String> {
+        let path = self.run_results_path();
+        let changed = std::fs::metadata(&path).and_then(|m| m.modified());
+        // File times can be coarser than the clock.
+        let start = start - std::time::Duration::from_secs(1);
+        if changed.is_ok_and(|t| t >= start) {
+            return std::fs::read_to_string(&path).map_err(|e| e.to_string());
+        }
+        let said = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        Err(format!("dbt did not finish: {}", said.trim()))
+    }
+
     pub async fn run_dbt(&self, selector: Option<String>) -> Result<DbtRunResult, String> {
-        let start = Instant::now();
+        let (start, started) = (Instant::now(), std::time::SystemTime::now());
         let mut args = vec!["run"];
         if let Some(sel) = &selector {
             args.push("--select");
             args.push(sel);
         }
-        let (code, _stdout, stderr) = self.run(&args).await?;
+        let (code, stdout, stderr) = self.run(&args).await?;
         let wallclock_seconds = start.elapsed().as_secs_f32();
 
-        let run_results = std::fs::read_to_string(self.run_results_path()).map_err(|e| {
-            format!("dbt run finished (exit {code}) but run_results.json could not be read: {e}. stderr: {stderr}")
-        })?;
+        let run_results = self.fresh_results(started, &stdout, &stderr)?;
         let parsed = parse_run_results(&run_results)?;
         let failed = parsed
             .results
@@ -172,11 +200,10 @@ impl DbtManager {
     }
 
     pub async fn run_tests(&self) -> Result<Vec<DbtTest>, String> {
-        let (code, _stdout, stderr) = self.run(&["test"]).await?;
+        let started = std::time::SystemTime::now();
+        let (_code, stdout, stderr) = self.run(&["test"]).await?;
 
-        let run_results = std::fs::read_to_string(self.run_results_path()).map_err(|e| {
-            format!("dbt test finished (exit {code}) but run_results.json could not be read: {e}. stderr: {stderr}")
-        })?;
+        let run_results = self.fresh_results(started, &stdout, &stderr)?;
         let parsed = parse_run_results(&run_results)?;
 
         let manifest = std::fs::read_to_string(self.manifest_path())
