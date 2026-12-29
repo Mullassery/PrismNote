@@ -46,14 +46,14 @@ const NOTEBOOK = {
   ],
 }
 
-async function openNotebook(page: Page) {
+async function openNotebook(page: Page, notebook: object = NOTEBOOK) {
   // Not '**/api/**', which would also match the app's own `src/api` modules.
   await page.route((url) => url.pathname.startsWith('/api/'), (route) => {
     const path = new URL(route.request().url()).pathname
     if (path === '/api/fs/list') {
       return route.fulfill({ json: { path: '/nb', parent: null, entries: [{ name: 'shared.ipynb', path: '/nb/shared.ipynb', is_dir: false }] } })
     }
-    if (path === '/api/fs/read') return route.fulfill({ json: { content: JSON.stringify(NOTEBOOK) } })
+    if (path === '/api/fs/read') return route.fulfill({ json: { content: JSON.stringify(notebook) } })
     return route.fulfill({ status: 404, json: { error: 'not mocked' } })
   })
   await page.goto('/')
@@ -63,7 +63,6 @@ async function openNotebook(page: Page) {
   await expect(browse.or(file).first()).toBeVisible()
   if (await browse.isVisible()) await browse.click()
   await file.first().dblclick()
-  await expect(page.getByText('plain output', { exact: true })).toBeVisible()
 }
 
 test('HTML in a notebook cannot act as the app', async ({ page }) => {
@@ -87,4 +86,18 @@ test('a framed output is as tall as its content', async ({ page }) => {
   await openNotebook(page)
   const height = async () => (await page.locator('iframe[title="Cell output"]').boundingBox())?.height
   await expect.poll(height).toBeLessThan(120)
+})
+
+// Chart libraries load first and draw later, often while out of view, where
+// browsers do not run a frame's resize observers.
+test('a framed output grows when its chart is drawn late and out of view', async ({ page }) => {
+  const late = `<div id="late"></div><script>
+    setTimeout(() => { document.getElementById('late').innerHTML = '<div style="height:450px">drawn</div>' }, 700)
+  </script>`
+  const filler = Array.from({ length: 6 }, (_, i) => code(`filler${i}`, output(`<p>filler ${i}</p>`)))
+  await openNotebook(page, { ...NOTEBOOK, cells: [...filler, code('late', output(late))] })
+  const frame = page.locator('iframe[title="Cell output"]')
+  await expect(frame).not.toBeInViewport()
+  await expect.poll(async () => (await frame.boundingBox())?.height).toBeGreaterThan(449)
+  await expect(frame).not.toBeInViewport()
 })

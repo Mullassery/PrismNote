@@ -13,7 +13,7 @@ accuracy in this pass).
 
 ## [Unreleased]
 
-## [1.13.0] - 2026-12-28
+## [1.13.0] - 2026-12-30
 
 ### Added
 - **Accounts.** `PRISMNOTE_REQUIRE_LOGIN=1` makes people sign in, with a password
