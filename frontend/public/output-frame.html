@@ -12,9 +12,17 @@
     document.write(event.data.html)
     document.close()
     const report = () => parent.postMessage({ height: document.documentElement.offsetHeight }, '*')
-    // At once as well: browsers may not run observers in a frame out of view.
     report()
     new ResizeObserver(report).observe(document.documentElement)
+    // Browsers may not run that observer in a frame out of view, and charts are
+    // often drawn there, so look again after the content changes as well.
+    let timer
+    const later = () => {
+      clearTimeout(timer)
+      timer = setTimeout(report, 100)
+    }
+    addEventListener('load', later)
+    new MutationObserver(later).observe(document, { childList: true, subtree: true, attributes: true })
   })
   parent.postMessage({ ready: true }, '*')
 </script>
