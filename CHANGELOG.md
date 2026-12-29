@@ -13,6 +13,16 @@ accuracy in this pass).
 
 ## [Unreleased]
 
+### Security
+- **Opening a notebook no longer lets it act as PrismNote.** HTML in saved
+  outputs and Markdown cells could run scripts in the app's page, and through it
+  run code on the computer. HTML with scripts or styles, such as charts, now runs
+  in a sandboxed frame; other HTML and Markdown are cleaned first.
+- The server refuses requests from every other origin, including pages of other
+  programs on this computer. Before, any `localhost` port was trusted.
+- Responses carry a Content Security Policy, so inline scripts cannot run in the
+  app's page.
+
 ## [1.13.0] - 2026-12-28
 
 ### Added

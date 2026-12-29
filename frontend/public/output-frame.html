@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Cell output</title>
+<script>
+  // Shows HTML from a notebook. It is always loaded in a sandboxed iframe (see
+  // components/HtmlOutput.tsx), so scripts in that HTML cannot reach PrismNote.
+  addEventListener('message', function show(event) {
+    if (event.source !== parent || typeof event.data?.html !== 'string') return
+    removeEventListener('message', show)
+    document.open()
+    document.write('<!doctype html><meta charset="utf-8"><style>body{margin:8px;font:14px system-ui,sans-serif}</style>')
+    document.write(event.data.html)
+    document.close()
+    const report = () => parent.postMessage({ height: document.documentElement.offsetHeight }, '*')
+    // At once as well: browsers may not run observers in a frame out of view.
+    report()
+    new ResizeObserver(report).observe(document.documentElement)
+  })
+  parent.postMessage({ ready: true }, '*')
+</script>

@@ -1,7 +1,7 @@
 /** AI Assistant: actions on, and questions about, the selected cell. */
 
 import { useEffect, useState } from 'react'
-import MDPreview from '@uiw/react-markdown-preview'
+import Markdown from './Markdown'
 import { Sparkles, Send, Copy, Check, Settings, RefreshCw, CornerDownLeft, X } from 'lucide-react'
 import { askAI, AI_ACTIONS, getSuggestedActions, type AIRequest, type CellLanguage } from '../lib/aiIntegration'
 import { activeAiModel, getAiConfig } from '../api/ai'
@@ -145,7 +145,7 @@ export default function AIAssistant({ cell, onApply, onOpenSettings, onClose }: 
                 <p className="whitespace-pre-wrap break-words">{m.text}</p>
               ) : (
                 m.text && (
-                  <MDPreview source={m.text} style={{ background: 'transparent', color: 'inherit', fontSize: 13 }} />
+                  <Markdown source={m.text} style={{ background: 'transparent', color: 'inherit', fontSize: 13 }} />
                 )
               )}
               {m.code && (

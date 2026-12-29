@@ -12,7 +12,7 @@ import {
   Plug,
   Search,
 } from 'lucide-react'
-import MDPreview from '@uiw/react-markdown-preview'
+import Markdown from './Markdown'
 import { getNotebookState, useNotebookStore } from '../hooks/useNotebookRedux'
 import { useFontSize } from '../hooks/useFontSize'
 import { ollamaEndpoint, getAiConfig, aiChat, webSearch } from '../api/ai'
@@ -509,7 +509,7 @@ export default function AgentPanel({ onClose, inBottomPanel = false }: { onClose
                 >
                   {m.role === 'assistant' ? (
                     <div className="text-[12px] max-w-none [&_code]:bg-black/40 [&_code]:text-amber-300 [&_code]:px-2 [&_code]:py-1 [&_code]:rounded [&_code]:font-mono [&_pre]:bg-black/40 [&_pre]:text-gray-100 [&_pre]:p-3 [&_pre]:rounded-lg [&_pre]:overflow-x-auto [&_pre]:text-[11px] [&_pre]:my-2 [&_a]:text-indigo-400 [&_a]:underline">
-                      <MDPreview source={stripActions(m.text) || (streaming && i === messages.length - 1 ? '…' : '')} />
+                      <Markdown source={stripActions(m.text) || (streaming && i === messages.length - 1 ? '…' : '')} />
                     </div>
                   ) : (
                     <div className="text-[12px] whitespace-pre-wrap break-words">{m.text}</div>

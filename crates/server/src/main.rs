@@ -57,7 +57,6 @@ use axum::{
 use rust_embed::RustEmbed;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 // The built frontend is embedded into the binary so a single downloaded
@@ -695,8 +694,8 @@ async fn main() -> anyhow::Result<()> {
         .nest("/ws", ws_routes)
         .fallback(static_handler)
         .layer(DefaultBodyLimit::max(50 * 1024 * 1024))
-        .layer(middleware::cors_layer())
         .layer(axum::middleware::from_fn(middleware::origin_guard))
+        .layer(axum::middleware::from_fn(middleware::security_headers))
         .layer(TraceLayer::new_for_http());
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));

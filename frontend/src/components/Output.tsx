@@ -1,9 +1,10 @@
-import MDPreview from '@uiw/react-markdown-preview'
+import Markdown from './Markdown'
 import { useEffect, useState } from 'react'
 import { AlertTriangle, ChevronRight } from 'lucide-react'
 import { outputLimit } from '../lib/preferences'
 import { parseTraceback } from '../lib/pyerror'
 import DataFrameView from './DataFrameView'
+import HtmlOutput from './HtmlOutput'
 import { usePlots } from '../hooks/usePlots'
 import { isDataFrame, type CellOutput, type MimeValue, type WidgetSpec } from '../types/notebook'
 
@@ -126,7 +127,7 @@ export default function Output({ output, onWidget }: OutputProps) {
   if (md) {
     return (
       <div className="bg-slate-800 p-3 rounded">
-        <MDPreview
+        <Markdown
           source={asText(md)}
           style={{ backgroundColor: 'transparent', color: '#e5e7eb' }}
         />
@@ -155,10 +156,7 @@ export default function Output({ output, onWidget }: OutputProps) {
             <LongText className="font-mono overflow-x-auto" text={asText(output.data['text/plain'])} />
           )}
           {output.data?.['text/html'] && (
-            <div
-              className="viz-container"
-              dangerouslySetInnerHTML={{ __html: asText(output.data['text/html']) }}
-            />
+            <HtmlOutput html={asText(output.data['text/html'])} />
           )}
         </div>
       )
@@ -174,10 +172,7 @@ export default function Output({ output, onWidget }: OutputProps) {
             />
           )}
           {output.data?.['text/html'] && (
-            <div
-              className="viz-container"
-              dangerouslySetInnerHTML={{ __html: asText(output.data['text/html']) }}
-            />
+            <HtmlOutput html={asText(output.data['text/html'])} />
           )}
           {output.data?.['application/json'] && (
             <pre className="font-mono text-xs overflow-x-auto text-gray-300">

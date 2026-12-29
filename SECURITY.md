@@ -19,8 +19,11 @@ possible.
 
 - **Cells are not sandboxed.** A cell can do anything the account that started
   PrismNote can do. Don't run notebooks you don't trust.
+- **Opening a notebook does not run its code.** HTML in its outputs may run
+  scripts, but in a sandboxed frame that PrismNote's server refuses. That frame
+  can still load things from the internet.
 - **The server listens on 127.0.0.1 only** and refuses requests under other host
-  names. Hosting it on a network is not supported.
+  names or from other web pages. Hosting it on a network is not supported.
 - **Without `PRISMNOTE_REQUIRE_LOGIN=1` there is no sign-in**: any program or
   person using the computer can use PrismNote.
 - **With it**, people sign in with a password (stored as a bcrypt hash) or

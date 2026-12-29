@@ -5,7 +5,7 @@ import type { editor as MonacoEditorNS } from 'monaco-editor'
 import { useSelector } from 'react-redux'
 import { isCellRunning } from '../store/notebookSelectors'
 import type { RootState } from '../store/store'
-import MDPreview from '@uiw/react-markdown-preview'
+import Markdown from './Markdown'
 import { useEffect, useRef, useState, useCallback, memo } from 'react'
 import { Play, Trash2, Sparkles, Wand2, Check, X, Loader2, Square, ChevronDown, GripVertical } from 'lucide-react'
 import Output from './Output'
@@ -452,7 +452,7 @@ function CellInner({ cell, cellIndex }: CellProps) {
             />
           ) : (
             <div onClick={() => setIsEditing(true)} className="cursor-pointer hover:opacity-80">
-              <MDPreview
+              <Markdown
                 source={sourceText}
                 style={{ backgroundColor: 'transparent', color: '#e5e7eb' }}
               />
@@ -468,7 +468,7 @@ function CellInner({ cell, cellIndex }: CellProps) {
             <span className="text-xs text-blue-300 flex items-center gap-1"><Sparkles size={12} /> Explanation</span>
             <button onClick={() => setExplanation(null)} className="p-0.5 rounded pn-hover pn-faint"><X size={13} /></button>
           </div>
-          <MDPreview source={explanation} style={{ backgroundColor: 'transparent', color: 'inherit', fontSize: 13 }} />
+          <Markdown source={explanation} style={{ backgroundColor: 'transparent', color: 'inherit', fontSize: 13 }} />
         </div>
       )}
 

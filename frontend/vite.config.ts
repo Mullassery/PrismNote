@@ -45,17 +45,16 @@ export default defineConfig({
   server: {
     // Proxy API + WebSocket calls to the PrismNote Rust backend (port 8000),
     // so cell execution, terminal, search, connectors, etc. work from the dev
-    // server instead of 404-ing against Vite.
+    // server instead of 404-ing against Vite. The Host header is passed on
+    // unchanged: the backend refuses requests whose Origin differs from it.
     proxy: {
       '/api': {
         target: 'http://localhost:8000',
-        changeOrigin: true,
         ws: true,
       },
       '/ws': {
         target: 'ws://localhost:8000',
         ws: true,
-        changeOrigin: true,
       },
     },
   },

@@ -1,27 +1,22 @@
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use tower_http::cors::{AllowOrigin, CorsLayer};
 
-/// True when `origin` is a local development/server origin (any port).
+/// True when `origin` is this server, as named by the request's own `host`.
 ///
-/// PrismNote is a local-first app: the UI is served from the same machine
-/// (embedded `frontend/dist`) and the Vite dev server proxies to it. Every
-/// legitimate origin is therefore `localhost`, `127.0.0.1` or `[::1]`. Anything
-/// else — i.e. a website the user happens to have open in another tab — must
-/// not be able to reach the API, or a drive-by request could run shell
-/// commands, read arbitrary files, or write to disk.
-fn origin_is_local(origin: &str) -> bool {
-    let rest = match origin.split_once("://") {
-        Some((scheme, rest)) if scheme == "http" || scheme == "https" => rest,
-        _ => return false,
-    };
-    authority_is_local(rest.split('/').next().unwrap_or(""))
+/// PrismNote serves its own page (and the Vite dev server passes on its own
+/// Host), so no other origin has any business here: not a website open in
+/// another tab, nor another program's page on a different local port.
+fn origin_is_ours(origin: &str, host: &str) -> bool {
+    match origin.split_once("://") {
+        Some(("http" | "https", authority)) => authority.eq_ignore_ascii_case(host),
+        _ => false,
+    }
 }
 
-/// True when a `host[:port]` authority (an Origin's, or a Host header) names
+/// True when a `host[:port]` authority from a Host header names
 /// this machine: `localhost`, `127.0.0.1` or `[::1]`, on any port.
 fn authority_is_local(host_port: &str) -> bool {
     let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
@@ -35,69 +30,64 @@ fn authority_is_local(host_port: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1")
 }
 
-/// Configure CORS for PrismNote.
-///
-/// Only local origins are allowed. This is deliberately *not*
-/// `CorsLayer::permissive()`: the API exposes powerful local capabilities
-/// (shell execution, filesystem access), so a permissive policy would let any
-/// web page in the browser talk to the server.
-pub fn cors_layer() -> CorsLayer {
-    CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _req| {
-            origin.to_str().map(origin_is_local).unwrap_or(false)
-        }))
-        .allow_credentials(true)
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::PUT,
-            Method::DELETE,
-            Method::OPTIONS,
-        ])
-        .allow_headers([
-            header::AUTHORIZATION,
-            header::CONTENT_TYPE,
-            header::ACCEPT,
-            header::COOKIE,
-        ])
-        .max_age(std::time::Duration::from_secs(3600))
+/// A header as text; one that is not readable text matches nothing.
+fn text(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+    headers.get(name).map(|v| v.to_str().unwrap_or(""))
 }
 
-/// Server-side defence against cross-site (drive-by) requests.
+/// Server-side defence against requests made by other web pages.
 ///
-/// CORS alone only governs whether the *browser* lets a page read the
-/// response; the request can still reach the server. Browsers attach an
-/// `Origin` header to every non-simple (state-changing) request, so rejecting
-/// state-changing requests whose `Origin` is not local blocks cross-site
-/// command execution even before the handler runs. Non-browser clients (CLI,
-/// tests) send no `Origin` and are unaffected.
+/// No CORS headers are sent, so browsers never let another origin read a
+/// response; this also stops such requests before the handler runs. Browsers
+/// attach `Origin` to every cross-origin request that is not a plain GET, and
+/// to WebSockets, which CORS does not cover. Notebook output runs in a
+/// sandboxed frame, whose origin is `null`, so it is refused as well.
+/// Non-browser clients (CLI, tests) send no `Origin` and are unaffected.
 pub async fn origin_guard(req: Request<Body>, next: Next) -> Response {
     // DNS rebinding: a website can point its own name at 127.0.0.1, and
     // then its GET requests (which carry no Origin) reach this server as
     // same-origin, so it could read files through /api/fs/read. The browser
     // still sends the website's name as Host, so refuse any Host that is
     // not this machine, on every method.
-    if let Some(host) = req.headers().get(header::HOST) {
-        if !host.to_str().is_ok_and(authority_is_local) {
-            return (StatusCode::FORBIDDEN, "Unknown Host header").into_response();
-        }
+    let host = text(req.headers(), header::HOST);
+    let origin = text(req.headers(), header::ORIGIN);
+    if host.is_some_and(|h| !authority_is_local(h)) {
+        return (StatusCode::FORBIDDEN, "Unknown Host header").into_response();
     }
-    let method = req.method().clone();
-    let state_changing = matches!(
-        method,
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    );
-    // CORS does not apply to WebSockets: without this, any website could open
-    // one and read cell output as it is printed.
-    let websocket = req.headers().contains_key(header::UPGRADE);
-    if state_changing || websocket {
-        if let Some(origin) = req.headers().get(header::ORIGIN) {
-            if !origin.to_str().is_ok_and(origin_is_local) {
-                return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
-            }
-        }
+    if origin.is_some_and(|o| !origin_is_ours(o, host.unwrap_or(""))) {
+        return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
     }
     next.run(req).await
+}
+
+/// The app's own page: only its own script files run, so markup that slips
+/// into it cannot. The chart library compiles its expressions, which needs
+/// `unsafe-eval`; Google's script is for signing in.
+const APP_POLICY: &str = "script-src 'self' 'unsafe-eval' https://accounts.google.com/gsi/; \
+     object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
+/// Notebook output: may run scripts, but never as this site.
+const OUTPUT_POLICY: &str = "sandbox allow-scripts; frame-ancestors 'self'";
+/// The API returns data, not pages.
+const API_POLICY: &str = "default-src 'none'; sandbox; frame-ancestors 'none'";
+
+/// Tell the browser what each response may do.
+pub async fn security_headers(req: Request<Body>, next: Next) -> Response {
+    let policy = match req.uri().path() {
+        "/output-frame.html" => OUTPUT_POLICY,
+        path if path.starts_with("/api/") => API_POLICY,
+        _ => APP_POLICY,
+    };
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(policy),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 /// Configure secure cookie settings
@@ -155,21 +145,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_origins_are_allowed() {
-        assert!(origin_is_local("http://localhost:8000"));
-        assert!(origin_is_local("http://localhost:5173"));
-        assert!(origin_is_local("https://127.0.0.1:8443"));
-        assert!(origin_is_local("http://[::1]:8000"));
-        assert!(origin_is_local("http://localhost"));
+    fn only_this_server_is_our_origin() {
+        assert!(origin_is_ours("http://localhost:8000", "localhost:8000"));
+        assert!(origin_is_ours("http://[::1]:8000", "[::1]:8000"));
+        for bad in [
+            "http://localhost:3000",
+            "http://127.0.0.1:8000",
+            "https://evil.example.com",
+            "http://localhost:8000.evil.com",
+            "file://localhost:8000",
+            "null",
+            "",
+        ] {
+            assert!(!origin_is_ours(bad, "localhost:8000"), "{bad}");
+        }
     }
 
-    #[test]
-    fn remote_and_malformed_origins_are_rejected() {
-        assert!(!origin_is_local("https://evil.example.com"));
-        assert!(!origin_is_local("http://127.0.0.1.evil.com"));
-        assert!(!origin_is_local("null"));
-        assert!(!origin_is_local("file://"));
-        assert!(!origin_is_local("http://192.168.1.10:8000"));
+    async fn status_for(host: &str, origin: Option<&str>) -> StatusCode {
+        use axum::{routing::get, Router};
+        use tower::Service;
+
+        let mut app = Router::new()
+            .route("/api/fs/read", get(|| async { "secret" }))
+            .layer(axum::middleware::from_fn(origin_guard));
+        let mut req = Request::builder()
+            .uri("/api/fs/read?path=/etc/passwd")
+            .header(header::HOST, host);
+        if let Some(origin) = origin {
+            req = req.header(header::ORIGIN, origin);
+        }
+        // Router is always ready, so `call` needs no poll_ready.
+        app.call(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn other_origins_are_refused_on_every_method() {
+        let ours = "localhost:8000";
+        for bad in ["https://evil.example", "http://localhost:3000", "null"] {
+            assert_eq!(status_for(ours, Some(bad)).await, StatusCode::FORBIDDEN);
+        }
+        let same = status_for(ours, Some("http://localhost:8000")).await;
+        assert_eq!(same, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn only_the_output_frame_may_run_inline_scripts() {
+        use axum::Router;
+        use tower::Service;
+
+        let mut app = Router::new()
+            .fallback(|| async { "" })
+            .layer(axum::middleware::from_fn(security_headers));
+        for (path, policy) in [
+            ("/", APP_POLICY),
+            ("/output-frame.html", OUTPUT_POLICY),
+            ("/api/fs/read", API_POLICY),
+        ] {
+            let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let response = app.call(req).await.unwrap();
+            assert_eq!(response.headers()[header::CONTENT_SECURITY_POLICY], policy);
+        }
+        assert!(!APP_POLICY.contains("unsafe-inline"));
+        assert!(!OUTPUT_POLICY.contains("allow-same-origin"));
     }
 
     #[test]
@@ -195,34 +235,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_rebound_host_cannot_read_through_get_routes() {
-        use axum::{routing::get, Router};
-        use tower::Service;
-
-        let app = Router::new()
-            .route("/api/fs/read", get(|| async { "secret" }))
-            .layer(axum::middleware::from_fn(origin_guard));
-        let call = |host: &'static str| {
-            let mut app = app.clone();
-            async move {
-                // Router is always ready, so `call` needs no poll_ready.
-                app.call(
-                    Request::builder()
-                        .uri("/api/fs/read?path=/etc/passwd")
-                        .header(header::HOST, host)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
-                .status()
-            }
-        };
         assert_eq!(
-            call("rebind.attacker.example:8000").await,
+            status_for("rebind.attacker.example:8000", None).await,
             StatusCode::FORBIDDEN
         );
-        assert_eq!(call("127.0.0.1:8000").await, StatusCode::OK);
-        assert_eq!(call("localhost:5173").await, StatusCode::OK);
+        assert_eq!(status_for("127.0.0.1:8000", None).await, StatusCode::OK);
+        assert_eq!(status_for("localhost:5173", None).await, StatusCode::OK);
     }
 
     #[test]
